@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from .mrs_fit import LactateAnalysis, SpectrumFitResult, VoxelComparison, cho_naa_grade
+from .mrs_localize import AnatomyVolume
 from .mrs_parser import VoxelGroup
 from .mrs_report import VOXEL_COLORS
 
@@ -27,6 +28,7 @@ def write_mrs_view_json(
     clinical_flags: list[dict[str, str]],
     protocol_text: str,
     html_report_path: Path | None = None,
+    anatomy: AnatomyVolume | None = None,
 ) -> Path:
     voxels_out: list[dict[str, Any]] = []
     for g in groups:
@@ -114,6 +116,9 @@ def write_mrs_view_json(
     payload = {
         "schema": "aegleum.mrs_view.v1",
         "html_report": str(html_report_path) if html_report_path else "",
+        "anatomy_series_uid": anatomy.series_uid if anatomy else "",
+        "anatomy_folder": anatomy.source_path if anatomy else "",
+        "anatomy_description": anatomy.series_description if anatomy else "",
         "voxels": voxels_out,
         "comparisons": [
             {

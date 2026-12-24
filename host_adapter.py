@@ -17,7 +17,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 TOOL_ID = "mrs-analysis"
-TOOL_VERSION = "1.1.0"
+TOOL_VERSION = "1.1.1"
 
 
 def emit(payload: dict) -> None:

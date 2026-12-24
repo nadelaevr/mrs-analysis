@@ -23,6 +23,7 @@ class AnatomyVolume:
     canon_data: np.ndarray
     canon_affine_ras: np.ndarray
     canon_voxel_sizes: tuple[float, float, float]
+    series_uid: str = ""
 
 
 def _score_anatomy_candidate(ds: pydicom.Dataset, n_files: int, target_for: str) -> float:
@@ -174,6 +175,7 @@ def load_anatomy(path: Path) -> AnatomyVolume:
         canon_data=c_data,
         canon_affine_ras=c_aff,
         canon_voxel_sizes=zooms,
+        series_uid=str(ds0.get("SeriesInstanceUID", "")),
     )
 
 

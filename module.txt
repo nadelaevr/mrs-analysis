@@ -1,7 +1,7 @@
 [module]
 id = mrs-analysis
 name = МР-спектроскопия (GE)
-version = 1.1.0
+version = 1.1.1
 command = python
 args = host_adapter.py --host-mode
 inputs = mrs:dicom, t1:dicom|nifti?

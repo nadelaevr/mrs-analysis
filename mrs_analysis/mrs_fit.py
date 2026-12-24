@@ -660,14 +660,6 @@ def build_clinical_flags(
                     "text": "Повышение мио-инозитола характерно для глиоза / астроцитарной пролиферации (часто при глиомах низкой степени).",
                 })
 
-        la = lactate_map.get(g.voxel_id)
-        if la and la.severity != "normal":
-            flags.append({
-                "severity": la.severity,
-                "color": la.color,
-                "title": f"{g.label}: {la.status}",
-                "text": la.explanation,
-            })
 
     # H2O / Cr drop warning from comparison
     for comp in comparisons:

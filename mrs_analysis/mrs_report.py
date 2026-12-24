@@ -19,7 +19,7 @@ from .mrs_fit import LactateAnalysis, SpectrumFitResult, VoxelComparison
 from .mrs_localize import AnatomyVolume
 from .mrs_parser import CSIGrid, VoxelGroup
 
-VOXEL_COLORS = ["#f97316", "#38bdf8", "#a78bfa", "#34d399", "#f43f5e", "#eab308"]
+VOXEL_COLORS = ["#f97316", "#38bdf8", "#22c55e", "#a855f7", "#f43f5e", "#eab308"]
 
 PEAK_LABELS_DISPLAY = [
     ("mI", 3.56, "#c084fc"),

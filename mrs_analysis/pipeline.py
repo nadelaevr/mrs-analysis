@@ -203,7 +203,7 @@ def run_mrs_pipeline(
     mrs_view_json = write_mrs_view_json(
         output_dir / "mrs_view.json",
         groups, fits_by_series, roles, comparisons, lactate_map, clinical_flags,
-        protocol_text, html_report_path=html_report,
+        protocol_text, html_report_path=html_report, anatomy=anatomy,
     )
 
     summary = {
