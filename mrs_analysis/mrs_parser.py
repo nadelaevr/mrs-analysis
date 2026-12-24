@@ -476,6 +476,7 @@ def discover_mrs_in_path(
     input_path: Path,
     auto_scan_study: bool = True,
     target_study_uid: str | None = None,
+    study_series: list[dict[str, Any]] | None = None,
 ) -> tuple[list[RawSpectrum], list[CSIGrid], str]:
     """Discover and parse MRS series from input_path (and optionally sibling folders of the same study)."""
     # First inspect input_path to get StudyInstanceUID if not given
@@ -532,14 +533,52 @@ def discover_mrs_in_path(
 
     scan_dir(input_path if input_path.is_dir() else input_path.parent, "")
 
-    if auto_scan_study and study_uid:
-        # Climb up to parent study directory (if input_path was a single series folder)
-        base_dir = input_path if input_path.is_dir() else input_path.parent
-        parent = base_dir.parent
-        if parent != base_dir and parent.exists():
-            # Avoid scanning huge drive roots
-            if len(list(parent.iterdir())) <= 80:
-                scan_dir(parent, study_uid)
+    if auto_scan_study:
+        # Priority 1: explicit study_series list passed by Aegleum (works for PACS separate temp folders!)
+        if study_series:
+            for item in study_series:
+                if not isinstance(item, dict):
+                    continue
+                item_suid = str(item.get("study_uid") or "").strip()
+                if study_uid and item_suid and item_suid != study_uid:
+                    continue
+                cand_first = str(item.get("first_path") or "").strip()
+                cand_folder = str(item.get("folder") or "").strip()
+                probe_path = Path(cand_first) if cand_first and Path(cand_first).is_file() else (Path(cand_folder) if cand_folder else None)
+                if probe_path is None or not probe_path.exists():
+                    continue
+                if probe_path.is_file():
+                    try:
+                        ds = pydicom.dcmread(str(probe_path), stop_before_pixels=True, force=True)
+                    except Exception:
+                        continue
+                    suid = str(ds.get("StudyInstanceUID", ""))
+                    if study_uid and suid and suid != study_uid:
+                        continue
+                    if is_mrs_dataset(ds):
+                        ser_uid = str(ds.get("SeriesInstanceUID", str(probe_path)))
+                        if ser_uid not in seen_series:
+                            seen_series.add(ser_uid)
+                            mrs_paths.append(probe_path)
+                elif probe_path.is_dir():
+                    scan_dir(probe_path, study_uid)
+
+        # Priority 2: climb up to parent study directory (local folders)
+        if study_uid:
+            base_dir = input_path if input_path.is_dir() else input_path.parent
+            parent = base_dir.parent
+            if parent != base_dir and parent.exists():
+                entries = list(parent.iterdir())
+                if len(entries) <= 80:
+                    scan_dir(parent, study_uid)
+                else:
+                    # Priority 3: PACS temp fallback (%TEMP%/pet-viewer-pacs-*)
+                    pacs_dirs = [
+                        e for e in entries
+                        if e.is_dir() and e.name.lower().startswith("pet-viewer-pacs")
+                    ]
+                    for pd in pacs_dirs[:40]:
+                        scan_dir(pd, study_uid)
 
     spectra: list[RawSpectrum] = []
     csi_grids: list[CSIGrid] = []

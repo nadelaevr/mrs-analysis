@@ -1,11 +1,11 @@
 [module]
 id = mrs-analysis
 name = МР-спектроскопия (GE)
-version = 1.0.0
+version = 1.1.0
 command = python
 args = host_adapter.py --host-mode
 inputs = mrs:dicom, t1:dicom|nifti?
-outputs = overlay, mask, table, scalar, curve, report
+outputs = overlay, mask, table, scalar, curve, mrs_view, report
 requires = numpy, scipy, pydicom, nibabel, matplotlib
 param = auto_scan_study|Автопоиск всех MRS-серий в исследовании|bool|1
 param = auto_find_anatomy|Автопоиск 3D анатомии (T1/T2/FLAIR)|bool|1

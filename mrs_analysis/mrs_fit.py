@@ -54,6 +54,7 @@ class SpectrumFitResult:
     cr_scale: float  # factor to divide signal_corr by for Cr=1 display
     water_scale: float | None  # factor to multiply signal_corr by for H2O-corrected display
     snr_naa: float
+    noise_std: float
     r2_fit: float
     fwhm_naa_hz: float
     quality_grade: str  # "Отличное", "Удовлетворительное", "Низкое"
@@ -382,6 +383,7 @@ def fit_spectrum(
         cr_scale=cr_a,
         water_scale=water_scale,
         snr_naa=snr_naa,
+        noise_std=noise_std,
         r2_fit=r2_fit,
         fwhm_naa_hz=fwhm_naa_hz,
         quality_grade=q_grade,
@@ -481,3 +483,207 @@ def compare_voxel_groups(
         )
 
     return roles, comparisons
+
+
+@dataclass
+class LactateAnalysis:
+    voxel_id: int
+    voxel_label: str
+    has_te35: bool
+    has_te144: bool
+    lac_pos_te35_cr: float | None
+    lac_inv_te144_cr: float | None  # positive depth of inverted peak (rel. to Cr)
+    lac_inv_snr: float | None
+    lip09_te35_cr: float | None
+    lip13_te35_cr: float | None
+    ala_inv_te144_snr: float | None
+    alanine_detected: bool
+    status: str          # short Russian label
+    severity: str        # "normal", "warning", "alert"
+    color: str           # hex
+    explanation: str     # clinical Russian explanation
+
+
+def cho_naa_grade(val: float | None) -> tuple[str, str]:
+    if val is None or not np.isfinite(val):
+        return "Нет данных", "#94a3b8"
+    if val < 0.60:
+        return "Норма", "#22c55e"
+    if val < 1.00:
+        return "Погранично", "#f59e0b"
+    if val < 1.50:
+        return "Повышено", "#f97316"
+    return "Выраженно повышено", "#ef4444"
+
+
+def analyze_lactate_and_lipids(
+    groups: list[VoxelGroup],
+    fits_by_series: dict[str, SpectrumFitResult],
+) -> dict[int, LactateAnalysis]:
+    """Analyze TE 35 <-> TE 144 Lactate inversion (1.33 ppm), Alanine (1.48 ppm), and Lipids (0.9/1.3 ppm)."""
+    out: dict[int, LactateAnalysis] = {}
+    for g in groups:
+        fr35 = None
+        fr144 = None
+        for sp in g.spectra:
+            fr = fits_by_series.get(sp.series_uid)
+            if fr is None:
+                continue
+            if sp.te_ms <= 60.0 and fr35 is None:
+                fr35 = fr
+            elif 115.0 <= sp.te_ms <= 165.0 and fr144 is None:
+                fr144 = fr
+
+        lac_pos_35: float | None = None
+        lip09_35: float | None = None
+        lip13_35: float | None = None
+        if fr35 is not None:
+            cr35 = max(fr35.cr_scale, 1e-6)
+            w_lac = (fr35.ppm_cal >= 1.24) & (fr35.ppm_cal <= 1.42)
+            w_lip09 = (fr35.ppm_cal >= 0.80) & (fr35.ppm_cal <= 1.02)
+            if np.any(w_lac):
+                lac_pos_35 = float(max(0.0, np.max(fr35.signal_corr[w_lac])) / cr35)
+            if np.any(w_lip09):
+                lip09_35 = float(max(0.0, np.max(fr35.signal_corr[w_lip09])) / cr35)
+            if "Lip13" in fr35.peaks:
+                lip13_35 = float(max(0.0, fr35.peaks["Lip13"].amplitude) / cr35)
+
+        lac_inv_144: float | None = None
+        lac_inv_snr: float | None = None
+        ala_inv_snr: float | None = None
+        if fr144 is not None:
+            cr144 = max(fr144.cr_scale, 1e-6)
+            nstd = max(fr144.noise_std, 1e-3)
+            w_lac = (fr144.ppm_cal >= 1.22) & (fr144.ppm_cal <= 1.42)
+            if np.any(w_lac):
+                min_val = float(np.min(fr144.signal_corr[w_lac]))
+                depth = max(0.0, -min_val)
+                lac_inv_144 = depth / cr144
+                lac_inv_snr = depth / nstd
+            w_ala = (fr144.ppm_cal >= 1.43) & (fr144.ppm_cal <= 1.55)
+            if np.any(w_ala):
+                ala_depth = max(0.0, -float(np.min(fr144.signal_corr[w_ala])))
+                ala_inv_snr = ala_depth / nstd
+
+        ala_det = bool(ala_inv_snr is not None and ala_inv_snr >= 3.2 and (lac_inv_snr is None or ala_inv_snr > lac_inv_snr * 0.9))
+
+        # Classification
+        has_inv = bool(fr144 is not None and lac_inv_snr is not None and lac_inv_144 is not None and lac_inv_snr >= 2.5 and lac_inv_144 >= 0.10)
+        has_lip09 = bool(lip09_35 is not None and lip09_35 >= 0.25)
+        has_pos13 = bool(lac_pos_35 is not None and lac_pos_35 >= 0.18)
+
+        if has_inv and has_lip09:
+            status = "Смешанный Lac + Lip"
+            severity, color = "alert", "#f97316"
+            expl = (
+                f"Инверсия на 1.33 ppm при TE 144 (глубина {lac_inv_144:.2f}×Cr, SNR {lac_inv_snr:.1f}) "
+                f"подтверждает лактат; выраженный пик 0.9 ppm на TE 35 ({lip09_35:.2f}×Cr) указывает на сопутствующие липиды (некроз/миелин)."
+            )
+        elif has_inv:
+            status = "Лактат подтверждён (инверсия TE 144)"
+            severity, color = "alert", "#ef4444"
+            expl = (
+                f"Инвертированный дублет на 1.33 ppm при TE 144 мс (глубина {lac_inv_144:.2f}×Cr, SNR {lac_inv_snr:.1f}) "
+                f"подтверждает лактат (анаэробный гликолиз / гипоксия / высокозлокачественный процесс)."
+            )
+        elif has_lip09 or has_pos13:
+            if fr144 is not None:
+                status = "Преимущественно липиды (без инверсии TE 144)"
+                severity, color = "warning", "#f59e0b"
+                expl = (
+                    f"Пик в области 0.9–1.3 ppm на TE 35 (Lip 0.9={lip09_35 or 0:.2f}×Cr, 1.3 ppm={lac_pos_35 or 0:.2f}×Cr) "
+                    f"не даёт достоверной инверсии на TE 144 (SNR_inv={lac_inv_snr or 0:.1f}), что характерно для липидов."
+                )
+            else:
+                status = "Пик 1.3 ppm (нужен TE 144 для Lac/Lip)"
+                severity, color = "warning", "#f59e0b"
+                expl = "Выявлен сигнал в области 0.9–1.3 ppm на TE 35; для разделения лактата и липидов требуется TE 144 мс."
+        else:
+            status = "Не выявлен"
+            severity, color = "normal", "#22c55e"
+            expl = "Значимых пиков лактата (1.33 ppm) и свободных липидов (0.9 ppm) не определяется."
+
+        if ala_det:
+            expl += f" Внимание: отмечен инвертированный сигнал на 1.48 ppm (SNR {ala_inv_snr:.1f}) — возможен аланин (маркер менингиомы)."
+
+        out[g.voxel_id] = LactateAnalysis(
+            voxel_id=g.voxel_id,
+            voxel_label=g.label,
+            has_te35=fr35 is not None,
+            has_te144=fr144 is not None,
+            lac_pos_te35_cr=lac_pos_35,
+            lac_inv_te144_cr=lac_inv_144,
+            lac_inv_snr=lac_inv_snr,
+            lip09_te35_cr=lip09_35,
+            lip13_te35_cr=lip13_35,
+            ala_inv_te144_snr=ala_inv_snr,
+            alanine_detected=ala_det,
+            status=status,
+            severity=severity,
+            color=color,
+            explanation=expl,
+        )
+    return out
+
+
+def build_clinical_flags(
+    groups: list[VoxelGroup],
+    fits_by_series: dict[str, SpectrumFitResult],
+    roles: dict[int, str],
+    comparisons: list[VoxelComparison],
+    lactate_map: dict[int, LactateAnalysis],
+) -> list[dict[str, str]]:
+    """Generate structured clinical flags (severity, title, text) for UI & protocol."""
+    flags: list[dict[str, str]] = []
+
+    for g in groups:
+        role = roles.get(g.voxel_id, "")
+        for sp in g.spectra:
+            fr = fits_by_series.get(sp.series_uid)
+            if fr is None:
+                continue
+            cn = fr.ratios.get("Cho/NAA")
+            if cn is not None and cn >= 1.0:
+                grade, col = cho_naa_grade(cn)
+                flags.append({
+                    "severity": "alert" if cn >= 1.5 else "warning",
+                    "color": col,
+                    "title": f"{g.label} (TE {sp.te_ms:.0f}): Cho/NAA = {cn:.2f} — {grade}",
+                    "text": "Повышение индекса Cho/NAA указывает на пролиферативную/мембранную активность и снижение нейрональной плотности.",
+                })
+            mi = fr.ratios.get("mI/Cr")
+            if sp.te_ms <= 60.0 and mi is not None and mi >= 0.70:
+                flags.append({
+                    "severity": "warning",
+                    "color": "#c084fc",
+                    "title": f"{g.label} (TE {sp.te_ms:.0f}): mI/Cr = {mi:.2f}",
+                    "text": "Повышение мио-инозитола характерно для глиоза / астроцитарной пролиферации (часто при глиомах низкой степени).",
+                })
+
+        la = lactate_map.get(g.voxel_id)
+        if la and la.severity != "normal":
+            flags.append({
+                "severity": la.severity,
+                "color": la.color,
+                "title": f"{g.label}: {la.status}",
+                "text": la.explanation,
+            })
+
+    # H2O / Cr drop warning from comparison
+    for comp in comparisons:
+        cr_w = comp.water_deltas_pct.get("Cr/H2O")
+        h2o_d = comp.h2o_delta_pct
+        if cr_w is not None and cr_w < -20.0:
+            h2o_txt = f" при росте сигнала H2O на {h2o_d:+.0f}% (отёк/тканевые изменения)" if h2o_d is not None and h2o_d > 15.0 else ""
+            flags.append({
+                "severity": "warning",
+                "color": "#38bdf8",
+                "title": f"Поправка на воду (TE {comp.te_ms:.0f}): Cr/H2O {cr_w:+.0f}%",
+                "text": (
+                    f"В {comp.lesion_label} концентрация Cr/H2O снижена на {abs(cr_w):.0f}%{h2o_txt}; "
+                    f"рост отношения Cho/Cr частично обусловлен падением креатина — оценивайте также Cho/H2O и NAA/H2O."
+                ),
+            })
+            break
+
+    return flags

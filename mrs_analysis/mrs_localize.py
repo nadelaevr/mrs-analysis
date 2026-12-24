@@ -247,3 +247,47 @@ def build_voxel_masks(
     canon_labels = np.rint(canon_overlay.get_fdata()).astype(np.uint8)
 
     return overlay_path, mask_paths, canon_labels
+
+
+def find_best_anatomy_in_study_series(
+    study_series: list[dict] | None,
+    target_for: str = "",
+    target_study_uid: str = "",
+) -> Path | None:
+    """Find best 3D anatomical DICOM folder from Aegleum's study_series list (including PACS temp folders)."""
+    if not study_series:
+        return None
+    best_path: Path | None = None
+    best_score = 0.0
+    for item in study_series:
+        if not isinstance(item, dict):
+            continue
+        suid = str(item.get("study_uid") or "").strip()
+        if target_study_uid and suid and suid != target_study_uid:
+            continue
+        n_slc = int(item.get("slice_count") or 0)
+        folder_str = str(item.get("folder") or "").strip()
+        first_str = str(item.get("first_path") or "").strip()
+        folder = Path(folder_str) if folder_str else (Path(first_str).parent if first_str else None)
+        if folder is None or not folder.exists():
+            continue
+        probe = Path(first_str) if first_str and Path(first_str).is_file() else None
+        if probe is None:
+            dcm_files = [p for p in folder.iterdir() if p.is_file() and p.stat().st_size >= 1024]
+            if len(dcm_files) < 16:
+                continue
+            probe = dcm_files[0]
+            n_slc = max(n_slc, len(dcm_files))
+        if n_slc < 16:
+            continue
+        try:
+            ds = pydicom.dcmread(str(probe), stop_before_pixels=True, force=True)
+        except Exception:
+            continue
+        if "ImagePositionPatient" not in ds or "ImageOrientationPatient" not in ds:
+            continue
+        sc = _score_anatomy_candidate(ds, n_slc, target_for)
+        if sc > best_score:
+            best_score = sc
+            best_path = folder
+    return best_path

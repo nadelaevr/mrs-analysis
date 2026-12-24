@@ -17,7 +17,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 TOOL_ID = "mrs-analysis"
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.1.0"
 
 
 def emit(payload: dict) -> None:
@@ -111,10 +111,12 @@ def run_host_mode(request: dict, output_dir: Path) -> int:
     from mrs_analysis.pipeline import run_mrs_pipeline
 
     out_sub = output_dir / "mrs-analysis"
+    study_series = request.get("study_series") if isinstance(request.get("study_series"), list) else None
     res = run_mrs_pipeline(
         mrs_input=mrs_path,
         output_dir=out_sub,
         anatomy_input=anat_path,
+        study_series=study_series,
         auto_scan_study=auto_scan,
         auto_find_anatomy=auto_anat,
         baseline_smooth=bl_smooth,
@@ -158,6 +160,9 @@ def run_host_mode(request: dict, output_dir: Path) -> int:
             emit({"type": "result", "kind": "scalar", "label": f"{g.label} NAA/Cr (TE {sp.te_ms:.0f})", "value": round(fr.ratios["NAA/Cr"], 3), "unit": ""})
         if fr.ratios.get("Cho/Cr") is not None:
             emit({"type": "result", "kind": "scalar", "label": f"{g.label} Cho/Cr (TE {sp.te_ms:.0f})", "value": round(fr.ratios["Cho/Cr"], 3), "unit": ""})
+
+    if res.mrs_view_json and res.mrs_view_json.is_file():
+        emit({"type": "result", "kind": "mrs_view", "path": str(res.mrs_view_json), "label": "Интерактивный спектр MRS"})
 
     if res.html_report and res.html_report.is_file():
         emit({"type": "result", "kind": "report", "path": str(res.html_report), "label": "Интерактивный отчёт MRS (HTML)"})

@@ -15,7 +15,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 import numpy as np
 
-from .mrs_fit import SpectrumFitResult, VoxelComparison
+from .mrs_fit import LactateAnalysis, SpectrumFitResult, VoxelComparison
 from .mrs_localize import AnatomyVolume
 from .mrs_parser import CSIGrid, VoxelGroup
 
@@ -463,6 +463,8 @@ def build_russian_protocol_text(
     fits_by_series: dict[str, SpectrumFitResult],
     roles: dict[int, str],
     comparisons: list[VoxelComparison],
+    lactate_map: dict[int, LactateAnalysis] | None = None,
+    clinical_flags: list[dict[str, str]] | None = None,
 ) -> str:
     lines = ["МР-СПЕКТРОСКОПИЯ (1H-MRS, GE PROBE-SV):"]
     for g in groups:
@@ -500,6 +502,16 @@ def build_russian_protocol_text(
             qc += ")"
             lines.append("    " + te_prefix + ", ".join(parts) + f"; {qc}.")
 
+    if lactate_map:
+        lac_lines = []
+        for g in groups:
+            la = lactate_map.get(g.voxel_id)
+            if la:
+                lac_lines.append(f"  {g.label}: {la.status} — {la.explanation}")
+        if lac_lines:
+            lines.append("Анализ лактата / липидов (TE 35 ↔ TE 144):")
+            lines.extend(lac_lines)
+
     if comparisons:
         lines.append("Сравнительный анализ (очаг vs контралатеральная норма):")
         for c in comparisons:
@@ -521,6 +533,10 @@ def build_russian_protocol_text(
                 f"(снижение NAA/Cr, повышение Cho/Cr и Cho/NAA) по сравнению с контралатеральной нормой ({c0.normal_label}), "
                 f"что характерно для пролиферативного/глиального процесса (оценивать в совокупности со структурной МРТ и контрастированием)."
             )
+    if clinical_flags:
+        for w in clinical_flags:
+            if "Cr/H2O" in w.get("title", ""):
+                lines.append("Примечание по воде (H2O): " + w.get("text", ""))
     return "\n".join(lines)
 
 
