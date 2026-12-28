@@ -10,7 +10,8 @@ import numpy as np
 
 from .mrs_fit import LactateAnalysis, SpectrumFitResult, VoxelComparison, cho_naa_grade
 from .mrs_localize import AnatomyVolume
-from .mrs_parser import VoxelGroup
+from .i18n import normalize_lang, role_text
+from .mrs_parser import VoxelGroup, fit_key
 from .mrs_report import VOXEL_COLORS
 
 
@@ -29,18 +30,20 @@ def write_mrs_view_json(
     protocol_text: str,
     html_report_path: Path | None = None,
     anatomy: AnatomyVolume | None = None,
+    lang: str = "en",
 ) -> Path:
+    lang = normalize_lang(lang)
     voxels_out: list[dict[str, Any]] = []
     for g in groups:
         col = VOXEL_COLORS[(g.voxel_id - 1) % len(VOXEL_COLORS)]
         la = lactate_map.get(g.voxel_id)
         spectra_out: list[dict[str, Any]] = []
         for sp in g.spectra:
-            fr = fits_by_series.get(sp.series_uid)
+            fr = fits_by_series.get(fit_key(sp))
             if fr is None:
                 continue
             win = (fr.ppm_cal >= 0.20) & (fr.ppm_cal <= 4.25)
-            cn_grade, cn_color = cho_naa_grade(fr.ratios.get("Cho/NAA"))
+            cn_grade, cn_color = cho_naa_grade(fr.ratios.get("Cho/NAA"), lang)
             peaks_out = []
             for pname, pk in fr.peaks.items():
                 if abs(pk.amplitude) <= 1e-4:
@@ -92,9 +95,10 @@ def write_mrs_view_json(
         voxels_out.append({
             "id": g.voxel_id,
             "label": g.label,
-            "role": roles.get(g.voxel_id, ""),
+            "role": role_text(roles.get(g.voxel_id, ""), lang),
+            "role_code": roles.get(g.voxel_id, ""),
             "color": col,
-            "hemisphere": g.geometry.hemisphere if g.geometry else "",
+            "hemisphere": g.geometry.hemisphere_label(lang) if g.geometry else "",
             "hemisphere_short": g.geometry.hemisphere_short if g.geometry else "",
             "center_lps": [round(v, 2) for v in g.geometry.center_lps] if g.geometry else None,
             "size_mm": [round(v, 1) for v in g.geometry.size_mm] if g.geometry else None,
@@ -115,6 +119,7 @@ def write_mrs_view_json(
 
     payload = {
         "schema": "aegleum.mrs_view.v1",
+        "lang": lang,
         "html_report": str(html_report_path) if html_report_path else "",
         "anatomy_series_uid": anatomy.series_uid if anatomy else "",
         "anatomy_folder": anatomy.source_path if anatomy else "",

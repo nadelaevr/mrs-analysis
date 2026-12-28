@@ -10,7 +10,8 @@ from scipy import sparse
 from scipy.optimize import least_squares
 from scipy.sparse.linalg import spsolve
 
-from .mrs_parser import RawSpectrum, VoxelGroup
+from .i18n import role_text, tr
+from .mrs_parser import RawSpectrum, VoxelGroup, fit_key
 
 
 @dataclass
@@ -57,9 +58,10 @@ class SpectrumFitResult:
     noise_std: float
     r2_fit: float
     fwhm_naa_hz: float
-    quality_grade: str  # "Отличное", "Удовлетворительное", "Низкое"
+    quality_grade: str  # localized grade ("Excellent" / "Отличное", ...)
     quality_color: str  # hex color
     lac_inverted: bool = False
+    quality_code: str = "good"  # "good", "fair", "poor"
 
 
 @dataclass
@@ -174,6 +176,7 @@ def fit_spectrum(
     spec: RawSpectrum,
     baseline_smooth: float = 1.0,
     water_correction: bool = True,
+    lang: str = "en",
 ) -> SpectrumFitResult:
     """Calibrate ppm, remove baseline, fit Pseudo-Voigt metabolite peaks, compute ratios & QC."""
     ppm_cal, ppm_shift = _calibrate_ppm(spec.ppm, spec.signal)
@@ -360,11 +363,12 @@ def fit_spectrum(
     ws_mid = (spec.prescan.water_supp_pct is None) or (spec.prescan.water_supp_pct >= 90.0)
 
     if fwhm_ok and ws_ok and snr_naa >= 10.0 and r2_fit >= 0.85:
-        q_grade, q_color = "Отличное", "#22c55e"
+        q_code, q_color = "good", "#22c55e"
     elif fwhm_mid and ws_mid and snr_naa >= 5.0 and r2_fit >= 0.65:
-        q_grade, q_color = "Удовлетворительное", "#f59e0b"
+        q_code, q_color = "fair", "#f59e0b"
     else:
-        q_grade, q_color = "Низкое", "#ef4444"
+        q_code, q_color = "poor", "#ef4444"
+    q_grade = tr({"good": "quality_good", "fair": "quality_fair", "poor": "quality_poor"}[q_code], lang)
 
     lac_inverted = bool(is_mid and lac_a < -0.15 * cr_a)
 
@@ -388,6 +392,7 @@ def fit_spectrum(
         fwhm_naa_hz=fwhm_naa_hz,
         quality_grade=q_grade,
         quality_color=q_color,
+        quality_code=q_code,
         lac_inverted=lac_inverted,
     )
 
@@ -396,12 +401,16 @@ def compare_voxel_groups(
     groups: list[VoxelGroup],
     fits_by_series: dict[str, SpectrumFitResult],
 ) -> tuple[dict[int, str], list[VoxelComparison]]:
-    """Identify likely lesion vs reference voxel and compute pairwise delta% per TE."""
+    """Identify likely lesion vs reference voxel and compute pairwise delta% per TE.
+
+    Returns role *codes* per voxel id ("single", "lesion", "reference", "extra");
+    use ``i18n.role_text`` to render them in the output language.
+    """
     roles: dict[int, str] = {}
     comparisons: list[VoxelComparison] = []
     if len(groups) < 2:
         if len(groups) == 1:
-            roles[groups[0].voxel_id] = "Исследуемый воксель"
+            roles[groups[0].voxel_id] = "single"
         return roles, comparisons
 
     # Pathology score per voxel: higher Cho/NAA, higher Cho/Cr, lower NAA/Cr, higher mI/Cr
@@ -409,7 +418,7 @@ def compare_voxel_groups(
     for g in groups:
         s_vals = []
         for sp in g.spectra:
-            fr = fits_by_series.get(sp.series_uid)
+            fr = fits_by_series.get(fit_key(sp))
             if fr is None:
                 continue
             cho_naa = fr.ratios.get("Cho/NAA") or 0.0
@@ -422,14 +431,14 @@ def compare_voxel_groups(
     ordered = sorted(groups, key=lambda g: scores[g.voxel_id], reverse=True)
     lesion = ordered[0]
     normal = ordered[-1]
-    roles[lesion.voxel_id] = "Очаг (вероятная патология)"
-    roles[normal.voxel_id] = "Контралатеральная норма"
+    roles[lesion.voxel_id] = "lesion"
+    roles[normal.voxel_id] = "reference"
     for g in ordered[1:-1]:
-        roles[g.voxel_id] = "Дополнительный воксель"
+        roles[g.voxel_id] = "extra"
 
     # Match spectra by TE (within 15 ms)
     for sp_l in lesion.spectra:
-        fr_l = fits_by_series.get(sp_l.series_uid)
+        fr_l = fits_by_series.get(fit_key(sp_l))
         if fr_l is None:
             continue
         best_n = min(
@@ -439,7 +448,7 @@ def compare_voxel_groups(
         )
         if best_n is None or abs(best_n.te_ms - sp_l.te_ms) > 15.0:
             continue
-        fr_n = fits_by_series.get(best_n.series_uid)
+        fr_n = fits_by_series.get(fit_key(best_n))
         if fr_n is None:
             continue
 
@@ -498,27 +507,28 @@ class LactateAnalysis:
     lip13_te35_cr: float | None
     ala_inv_te144_snr: float | None
     alanine_detected: bool
-    status: str          # short Russian label
+    status: str          # short localized label
     severity: str        # "normal", "warning", "alert"
     color: str           # hex
-    explanation: str     # clinical Russian explanation
+    explanation: str     # localized clinical explanation
 
 
-def cho_naa_grade(val: float | None) -> tuple[str, str]:
+def cho_naa_grade(val: float | None, lang: str = "en") -> tuple[str, str]:
     if val is None or not np.isfinite(val):
-        return "Нет данных", "#94a3b8"
+        return tr("cn_na", lang), "#94a3b8"
     if val < 0.60:
-        return "Норма", "#22c55e"
+        return tr("cn_normal", lang), "#22c55e"
     if val < 1.00:
-        return "Погранично", "#f59e0b"
+        return tr("cn_borderline", lang), "#f59e0b"
     if val < 1.50:
-        return "Повышено", "#f97316"
-    return "Выраженно повышено", "#ef4444"
+        return tr("cn_elevated", lang), "#f97316"
+    return tr("cn_marked", lang), "#ef4444"
 
 
 def analyze_lactate_and_lipids(
     groups: list[VoxelGroup],
     fits_by_series: dict[str, SpectrumFitResult],
+    lang: str = "en",
 ) -> dict[int, LactateAnalysis]:
     """Analyze TE 35 <-> TE 144 Lactate inversion (1.33 ppm), Alanine (1.48 ppm), and Lipids (0.9/1.3 ppm)."""
     out: dict[int, LactateAnalysis] = {}
@@ -526,7 +536,7 @@ def analyze_lactate_and_lipids(
         fr35 = None
         fr144 = None
         for sp in g.spectra:
-            fr = fits_by_series.get(sp.series_uid)
+            fr = fits_by_series.get(fit_key(sp))
             if fr is None:
                 continue
             if sp.te_ms <= 60.0 and fr35 is None:
@@ -572,39 +582,36 @@ def analyze_lactate_and_lipids(
         has_lip09 = bool(lip09_35 is not None and lip09_35 >= 0.25)
         has_pos13 = bool(lac_pos_35 is not None and lac_pos_35 >= 0.18)
 
+        # Label the intermediate-TE acquisition by its actual TE (135-144 ms depending on vendor).
+        te_mid_lbl = f"{fr144.raw.te_ms:.0f}" if fr144 is not None else "144"
+
         if has_inv and has_lip09:
-            status = "Смешанный Lac + Lip"
+            status = tr("lac_mixed", lang)
             severity, color = "alert", "#f97316"
-            expl = (
-                f"Инверсия на 1.33 ppm при TE 144 (глубина {lac_inv_144:.2f}×Cr, SNR {lac_inv_snr:.1f}) "
-                f"подтверждает лактат; выраженный пик 0.9 ppm на TE 35 ({lip09_35:.2f}×Cr) указывает на сопутствующие липиды (некроз/миелин)."
-            )
+            expl = tr("lac_expl_mixed", lang, te=te_mid_lbl, depth=lac_inv_144, snr=lac_inv_snr, lip=lip09_35 or 0.0)
         elif has_inv:
-            status = "Лактат подтверждён (инверсия TE 144)"
+            status = tr("lac_confirmed", lang, te=te_mid_lbl)
             severity, color = "alert", "#ef4444"
-            expl = (
-                f"Инвертированный дублет на 1.33 ppm при TE 144 мс (глубина {lac_inv_144:.2f}×Cr, SNR {lac_inv_snr:.1f}) "
-                f"подтверждает лактат (анаэробный гликолиз / гипоксия / высокозлокачественный процесс)."
-            )
+            expl = tr("lac_expl_confirmed", lang, te=te_mid_lbl, depth=lac_inv_144, snr=lac_inv_snr)
         elif has_lip09 or has_pos13:
             if fr144 is not None:
-                status = "Преимущественно липиды (без инверсии TE 144)"
+                status = tr("lac_lipids", lang, te=te_mid_lbl)
                 severity, color = "warning", "#f59e0b"
-                expl = (
-                    f"Пик в области 0.9–1.3 ppm на TE 35 (Lip 0.9={lip09_35 or 0:.2f}×Cr, 1.3 ppm={lac_pos_35 or 0:.2f}×Cr) "
-                    f"не даёт достоверной инверсии на TE 144 (SNR_inv={lac_inv_snr or 0:.1f}), что характерно для липидов."
+                expl = tr(
+                    "lac_expl_lipids", lang,
+                    lip=lip09_35 or 0.0, pos=lac_pos_35 or 0.0, te=te_mid_lbl, snr=lac_inv_snr or 0.0,
                 )
             else:
-                status = "Пик 1.3 ppm (нужен TE 144 для Lac/Lip)"
+                status = tr("lac_need_long", lang)
                 severity, color = "warning", "#f59e0b"
-                expl = "Выявлен сигнал в области 0.9–1.3 ppm на TE 35; для разделения лактата и липидов требуется TE 144 мс."
+                expl = tr("lac_expl_need_long", lang)
         else:
-            status = "Не выявлен"
+            status = tr("lac_none", lang)
             severity, color = "normal", "#22c55e"
-            expl = "Значимых пиков лактата (1.33 ppm) и свободных липидов (0.9 ppm) не определяется."
+            expl = tr("lac_expl_none", lang)
 
         if ala_det:
-            expl += f" Внимание: отмечен инвертированный сигнал на 1.48 ppm (SNR {ala_inv_snr:.1f}) — возможен аланин (маркер менингиомы)."
+            expl += tr("lac_expl_alanine", lang, snr=ala_inv_snr or 0.0)
 
         out[g.voxel_id] = LactateAnalysis(
             voxel_id=g.voxel_id,
@@ -632,6 +639,7 @@ def build_clinical_flags(
     roles: dict[int, str],
     comparisons: list[VoxelComparison],
     lactate_map: dict[int, LactateAnalysis],
+    lang: str = "en",
 ) -> list[dict[str, str]]:
     """Generate structured clinical flags (severity, title, text) for UI & protocol."""
     flags: list[dict[str, str]] = []
@@ -639,17 +647,17 @@ def build_clinical_flags(
     for g in groups:
         role = roles.get(g.voxel_id, "")
         for sp in g.spectra:
-            fr = fits_by_series.get(sp.series_uid)
+            fr = fits_by_series.get(fit_key(sp))
             if fr is None:
                 continue
             cn = fr.ratios.get("Cho/NAA")
             if cn is not None and cn >= 1.0:
-                grade, col = cho_naa_grade(cn)
+                grade, col = cho_naa_grade(cn, lang)
                 flags.append({
                     "severity": "alert" if cn >= 1.5 else "warning",
                     "color": col,
                     "title": f"{g.label} (TE {sp.te_ms:.0f}): Cho/NAA = {cn:.2f} — {grade}",
-                    "text": "Повышение индекса Cho/NAA указывает на пролиферативную/мембранную активность и снижение нейрональной плотности.",
+                    "text": tr("flag_cn_text", lang),
                 })
             mi = fr.ratios.get("mI/Cr")
             if sp.te_ms <= 60.0 and mi is not None and mi >= 0.70:
@@ -657,7 +665,7 @@ def build_clinical_flags(
                     "severity": "warning",
                     "color": "#c084fc",
                     "title": f"{g.label} (TE {sp.te_ms:.0f}): mI/Cr = {mi:.2f}",
-                    "text": "Повышение мио-инозитола характерно для глиоза / астроцитарной пролиферации (часто при глиомах низкой степени).",
+                    "text": tr("flag_mi_text", lang),
                 })
 
 
@@ -666,15 +674,12 @@ def build_clinical_flags(
         cr_w = comp.water_deltas_pct.get("Cr/H2O")
         h2o_d = comp.h2o_delta_pct
         if cr_w is not None and cr_w < -20.0:
-            h2o_txt = f" при росте сигнала H2O на {h2o_d:+.0f}% (отёк/тканевые изменения)" if h2o_d is not None and h2o_d > 15.0 else ""
+            h2o_txt = tr("flag_water_h2o", lang, d=h2o_d) if h2o_d is not None and h2o_d > 15.0 else ""
             flags.append({
                 "severity": "warning",
                 "color": "#38bdf8",
-                "title": f"Поправка на воду (TE {comp.te_ms:.0f}): Cr/H2O {cr_w:+.0f}%",
-                "text": (
-                    f"В {comp.lesion_label} концентрация Cr/H2O снижена на {abs(cr_w):.0f}%{h2o_txt}; "
-                    f"рост отношения Cho/Cr частично обусловлен падением креатина — оценивайте также Cho/H2O и NAA/H2O."
-                ),
+                "title": tr("flag_water_title", lang, te=f"{comp.te_ms:.0f}", d=cr_w),
+                "text": tr("flag_water_text", lang, lesion=comp.lesion_label, d=abs(cr_w), h2o=h2o_txt),
             })
             break
 

@@ -1,4 +1,4 @@
-"""End-to-end GE MR Spectroscopy analysis pipeline."""
+"""End-to-end MR spectroscopy analysis pipeline (multi-vendor)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from .i18n import normalize_lang, role_text, tr
 from .mrs_fit import (
     LactateAnalysis,
     SpectrumFitResult,
@@ -26,9 +27,9 @@ from .mrs_localize import (
     find_best_anatomy_in_study_series,
     load_anatomy,
 )
-from .mrs_parser import CSIGrid, VoxelGroup, discover_mrs_in_path, group_spectra_by_voxel
+from .mrs_parser import CSIGrid, VoxelGroup, discover_mrs_in_path, fit_key, group_spectra_by_voxel
 from .mrs_report import (
-    build_russian_protocol_text,
+    build_protocol_text,
     generate_comparison_png,
     generate_html_report,
     generate_overview_png,
@@ -69,13 +70,16 @@ def run_mrs_pipeline(
     water_correction: bool = True,
     anonymize: bool = False,
     progress_cb: Callable[[float, str], None] | None = None,
+    lang: str = "en",
 ) -> PipelineOutputs:
+    lang = normalize_lang(lang)
+
     def report(pct: float, msg: str) -> None:
         if progress_cb:
             progress_cb(pct, msg)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    report(0.08, "Поиск и чтение серий МР-спектроскопии...")
+    report(0.08, tr("prog_discover", lang))
 
     spectra, csi_grids, study_uid = discover_mrs_in_path(
         mrs_input,
@@ -83,27 +87,32 @@ def run_mrs_pipeline(
         study_series=study_series,
     )
     if not spectra and not csi_grids:
-        raise ValueError(f"В папке {mrs_input} не найдены DICOM-серии МР-спектроскопии (GE PROBE-SV / CSI / MRS).")
+        raise ValueError(tr("err_no_mrs", lang, path=mrs_input))
+
+    # CSI-only studies: analyse every CSI voxel as a spectrum group.
+    if not spectra and csi_grids:
+        spectra = [v for grid in csi_grids for v in grid.voxels]
 
     groups = group_spectra_by_voxel(spectra)
-    report(0.25, f"Найдено серий: {len(spectra)}, вокселей: {len(groups)}. Фиттинг пиков...")
+    report(0.25, tr("prog_found", lang, n=len(spectra), v=len(groups)))
 
     fits_by_series: dict[str, SpectrumFitResult] = {}
     for idx, sp in enumerate(spectra):
-        fits_by_series[sp.series_uid] = fit_spectrum(
-            sp, baseline_smooth=baseline_smooth, water_correction=water_correction
+        fits_by_series[fit_key(sp)] = fit_spectrum(
+            sp, baseline_smooth=baseline_smooth, water_correction=water_correction, lang=lang
         )
-        report(0.25 + 0.30 * (idx + 1) / max(1, len(spectra)), f"Фиттинг #{sp.series_number} (TE {sp.te_ms:.0f} мс)...")
+        report(0.25 + 0.30 * (idx + 1) / max(1, len(spectra)), tr("prog_fit", lang, series=sp.series_number, te=f"{sp.te_ms:.0f}"))
 
     for grid in csi_grids:
         for v in grid.voxels:
-            fits_by_series[f"{v.series_uid}_{v.grid_index}"] = fit_spectrum(
-                v, baseline_smooth=baseline_smooth, water_correction=water_correction
+            fits_by_series.setdefault(
+                fit_key(v),
+                fit_spectrum(v, baseline_smooth=baseline_smooth, water_correction=water_correction, lang=lang),
             )
 
     roles, comparisons = compare_voxel_groups(groups, fits_by_series)
-    lactate_map = analyze_lactate_and_lipids(groups, fits_by_series)
-    clinical_flags = build_clinical_flags(groups, fits_by_series, roles, comparisons, lactate_map)
+    lactate_map = analyze_lactate_and_lipids(groups, fits_by_series, lang=lang)
+    clinical_flags = build_clinical_flags(groups, fits_by_series, roles, comparisons, lactate_map, lang=lang)
 
     # 3D anatomy localization
     anatomy: AnatomyVolume | None = None
@@ -129,25 +138,25 @@ def run_mrs_pipeline(
                 anat_path = find_best_anatomy_folder(base_dir.parent, target_for=target_for, target_study_uid=study_uid)
 
     if anat_path is not None and anat_path.exists():
-        report(0.62, f"Загрузка 3D-анатомии ({anat_path.name}) и локализация вокселей...")
+        report(0.62, tr("prog_anatomy", lang, name=anat_path.name))
         try:
             anatomy = load_anatomy(anat_path)
             overlay_nifti, voxel_masks, canon_labels = build_voxel_masks(anatomy, groups, output_dir)
         except Exception:
             anatomy = None
 
-    report(0.76, "Построение графиков, интерактивного вида и отчёта...")
+    report(0.76, tr("prog_report", lang))
     overview_png = generate_overview_png(
         output_dir / "mrs_overview.png",
-        groups, fits_by_series, roles, anatomy, canon_labels, anonymize=anonymize,
+        groups, fits_by_series, roles, anatomy, canon_labels, anonymize=anonymize, lang=lang,
     )
     comparison_png = generate_comparison_png(
         output_dir / "mrs_comparison.png",
-        groups, fits_by_series, roles, comparisons,
+        groups, fits_by_series, roles, comparisons, lang=lang,
     )
-    protocol_text = build_russian_protocol_text(
+    protocol_text = build_protocol_text(
         groups, fits_by_series, roles, comparisons,
-        lactate_map=lactate_map, clinical_flags=clinical_flags,
+        lactate_map=lactate_map, clinical_flags=clinical_flags, lang=lang,
     )
     protocol_txt = output_dir / "mrs_protocol.txt"
     protocol_txt.write_text(protocol_text, encoding="utf-8")
@@ -156,23 +165,17 @@ def run_mrs_pipeline(
     metrics_csv = output_dir / "mrs_metrics.csv"
     with metrics_csv.open("w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.writer(fh)
-        writer.writerow([
-            "Воксель", "Роль", "Серия", "TE_мс", "Полушарие", "Объём_см3",
-            "NAA/Cr", "Cho/Cr", "Cho/NAA", "mI/Cr", "Lac/Cr",
-            "GE_NAA/Cr", "GE_Cho/Cr", "GE_mI/Cr",
-            "NAA/H2O", "Cr/H2O", "Cho/H2O", "H2O_инт",
-            "FWHM_Гц", "Вода_%", "SNR", "R2", "Качество", "Лактат_Липиды",
-        ])
+        writer.writerow(tr("csv_header", lang).split(","))
         for g in groups:
             la = lactate_map.get(g.voxel_id)
             for sp in g.spectra:
-                fr = fits_by_series[sp.series_uid]
+                fr = fits_by_series[fit_key(sp)]
                 ge = sp.ge_ref
                 def _r(v: float | None, d: int = 3) -> str:
                     return f"{v:.{d}f}" if v is not None and np.isfinite(v) else ""
                 writer.writerow([
-                    g.label, roles.get(g.voxel_id, ""), sp.series_number, f"{sp.te_ms:.0f}",
-                    g.geometry.hemisphere if g.geometry else "",
+                    g.label, role_text(roles.get(g.voxel_id, ""), lang), sp.series_number, f"{sp.te_ms:.0f}",
+                    g.geometry.hemisphere_label(lang) if g.geometry else "",
                     f"{g.geometry.volume_cm3:.1f}" if g.geometry else "",
                     _r(fr.ratios["NAA/Cr"]), _r(fr.ratios["Cho/Cr"]), _r(fr.ratios["Cho/NAA"]),
                     _r(fr.ratios["mI/Cr"]), _r(fr.ratios["Lac/Cr"]),
@@ -185,9 +188,9 @@ def run_mrs_pipeline(
 
     primary_curve_csv = output_dir / "mrs_primary_spectrum.csv"
     if groups and groups[0].spectra:
-        focus_vid = next((vid for vid, r in roles.items() if "Очаг" in r), groups[0].voxel_id)
+        focus_vid = next((vid for vid, r in roles.items() if r == "lesion"), groups[0].voxel_id)
         focus_grp = next(g for g in groups if g.voxel_id == focus_vid)
-        fr0 = fits_by_series[focus_grp.spectra[0].series_uid]
+        fr0 = fits_by_series[fit_key(focus_grp.spectra[0])]
         win = (fr0.ppm_cal >= 0.25) & (fr0.ppm_cal <= 4.20)
         with primary_curve_csv.open("w", encoding="utf-8", newline="") as fh:
             fh.write("# ppm,signal_cr_norm\n")
@@ -197,13 +200,13 @@ def run_mrs_pipeline(
     html_report = generate_html_report(
         output_dir / "mrs_report.html",
         groups, fits_by_series, roles, comparisons, anatomy, canon_labels, csi_grids,
-        protocol_text, anonymize=anonymize,
+        protocol_text, anonymize=anonymize, lang=lang,
     )
 
     mrs_view_json = write_mrs_view_json(
         output_dir / "mrs_view.json",
         groups, fits_by_series, roles, comparisons, lactate_map, clinical_flags,
-        protocol_text, html_report_path=html_report, anatomy=anatomy,
+        protocol_text, html_report_path=html_report, anatomy=anatomy, lang=lang,
     )
 
     summary = {
@@ -228,11 +231,11 @@ def run_mrs_pipeline(
                     {
                         "series_number": sp.series_number,
                         "te_ms": sp.te_ms,
-                        "ratios": fits_by_series[sp.series_uid].ratios,
-                        "water_conc": fits_by_series[sp.series_uid].water_conc,
-                        "snr_naa": round(fits_by_series[sp.series_uid].snr_naa, 2),
-                        "r2_fit": round(fits_by_series[sp.series_uid].r2_fit, 4),
-                        "quality": fits_by_series[sp.series_uid].quality_grade,
+                        "ratios": fits_by_series[fit_key(sp)].ratios,
+                        "water_conc": fits_by_series[fit_key(sp)].water_conc,
+                        "snr_naa": round(fits_by_series[fit_key(sp)].snr_naa, 2),
+                        "r2_fit": round(fits_by_series[fit_key(sp)].r2_fit, 4),
+                        "quality": fits_by_series[fit_key(sp)].quality_grade,
                     }
                     for sp in g.spectra
                 ],
@@ -245,7 +248,7 @@ def run_mrs_pipeline(
     summary_json = output_dir / "mrs_summary.json"
     summary_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    report(1.0, "Анализ МР-спектроскопии завершён.")
+    report(1.0, tr("prog_done", lang))
     return PipelineOutputs(
         out_dir=output_dir,
         groups=groups,

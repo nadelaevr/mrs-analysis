@@ -95,7 +95,7 @@ def test_fit_te35_and_te144_inverted_lactate() -> None:
     groups = group_spectra_by_voxel([sp35, sp144, sp_n])
     assert len(groups) == 2
     roles, comps = compare_voxel_groups(groups, {"u1": fr35, "u2": fr144, "u3": fr_n})
-    assert "Очаг" in roles[1]
-    assert "норма" in roles[2].lower()
+    assert roles[1] == "lesion"
+    assert roles[2] == "reference"
     assert len(comps) == 1
     assert comps[0].ratio_deltas_pct["Cho/NAA"] > 50.0

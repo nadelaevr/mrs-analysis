@@ -1,16 +1,15 @@
 [module]
 id = mrs-analysis
-name = МР-спектроскопия (GE)
-version = 1.1.1
+name = MR Spectroscopy
+version = 1.2.0
 command = python
 args = host_adapter.py --host-mode
 inputs = mrs:dicom, t1:dicom|nifti?
 outputs = overlay, mask, table, scalar, curve, mrs_view, report
 requires = numpy, scipy, pydicom, nibabel, matplotlib
-param = auto_scan_study|Автопоиск всех MRS-серий в исследовании|bool|1
-param = auto_find_anatomy|Автопоиск 3D анатомии (T1/T2/FLAIR)|bool|1
-param = normalize|Нормировка спектра|choice|cr|cr,water,raw
-param = baseline_smooth|Сглаживание базовой линии|number|1.0|0.1|5.0|0.1
-param = water_correction|Поправка на неподавленную воду (H2O)|bool|1
-param = anonymize|Скрыть ФИО пациента в графиках и отчёте|bool|0
+param = auto_scan_study|Find all MRS series in the study|bool|1
+param = auto_find_anatomy|Find 3D anatomy automatically (T1/T2/FLAIR)|bool|1
+param = baseline_smooth|Baseline smoothing|number|1.0|0.1|5.0|0.1
+param = water_correction|Unsuppressed-water (H2O) reference|bool|1
+param = anonymize|Hide patient ID in plots and report|bool|0
 source = .

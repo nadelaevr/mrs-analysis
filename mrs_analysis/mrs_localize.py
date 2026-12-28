@@ -136,7 +136,12 @@ def load_anatomy(path: Path) -> AnatomyVolume:
     iop = np.array([float(x) for x in ds0.ImageOrientationPatient], dtype=np.float64)
     row_cos = iop[:3]
     col_cos = iop[3:]
-    ps = [float(x) for x in ds0.PixelSpacing]
+    try:
+        ps = [float(x) for x in ds0.PixelSpacing]
+        if len(ps) < 2 or min(ps) <= 0:
+            raise ValueError
+    except Exception:
+        ps = [1.0, 1.0]  # missing PixelSpacing: fall back to 1 mm pixels
     ipp0 = np.array([float(x) for x in ds0.ImagePositionPatient], dtype=np.float64)
     ipp_last = np.array([float(x) for x in ds_last.ImagePositionPatient], dtype=np.float64)
     slc_vec = (ipp_last - ipp0) / max(1, len(slices) - 1)

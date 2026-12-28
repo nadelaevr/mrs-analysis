@@ -1,4 +1,4 @@
-"""High-DPI medical PNG plots, Russian protocol text, and self-contained interactive HTML report."""
+"""High-DPI PNG plots, protocol text, and self-contained interactive HTML report (English by default, optional Russian)."""
 
 from __future__ import annotations
 
@@ -15,9 +15,10 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 import numpy as np
 
+from .i18n import kind_label, role_text, tr
 from .mrs_fit import LactateAnalysis, SpectrumFitResult, VoxelComparison
 from .mrs_localize import AnatomyVolume
-from .mrs_parser import CSIGrid, VoxelGroup
+from .mrs_parser import CSIGrid, VoxelGroup, fit_key
 
 VOXEL_COLORS = ["#f97316", "#38bdf8", "#22c55e", "#a855f7", "#f43f5e", "#eab308"]
 
@@ -169,7 +170,8 @@ def _plot_single_spectrum(
     fit: SpectrumFitResult,
     voxel_label: str,
     color: str,
-    role_text: str = "",
+    role_label: str = "",
+    lang: str = "en",
 ) -> None:
     ppm = fit.ppm_cal
     win = (ppm >= 0.25) & (ppm <= 4.20)
@@ -179,8 +181,8 @@ def _plot_single_spectrum(
 
     ax.set_facecolor("#0f172a")
     ax.axhline(0.0, color="#334155", linewidth=0.8, linestyle="--")
-    ax.plot(x, y_corr, color="#e2e8f0", linewidth=1.15, alpha=0.88, label="Спектр")
-    ax.plot(x, y_fit, color=color, linewidth=1.65, alpha=0.95, label="Фит (Voigt)")
+    ax.plot(x, y_corr, color="#e2e8f0", linewidth=1.15, alpha=0.88, label=tr("plot_spectrum", lang))
+    ax.plot(x, y_fit, color=color, linewidth=1.65, alpha=0.95, label=tr("plot_fit", lang))
     ax.fill_between(x, 0.0, y_fit, color=color, alpha=0.10)
 
     ymax = max(float(np.max(y_corr)), float(np.max(y_fit)), 1.5)
@@ -230,15 +232,15 @@ def _plot_single_spectrum(
         sp.set_edgecolor("#334155")
 
     hem = fit.raw.geometry.hemisphere_short if fit.raw.geometry else "?"
-    title_str = f"{voxel_label} ({hem}) · #{fit.raw.series_number} · TE {fit.raw.te_ms:.0f} мс"
-    if role_text:
-        title_str += f" · {role_text}"
+    title_str = f"{voxel_label} ({hem}) · #{fit.raw.series_number} · TE {fit.raw.te_ms:.0f} {tr('plot_ms', lang)}"
+    if role_label:
+        title_str += f" · {role_label}"
     ax.set_title(title_str, color="#f8fafc", fontsize=9.5, fontweight="bold", loc="left", pad=5)
 
     badge_lines = [
         f"NAA/Cr {fit.ratios['NAA/Cr']:.2f}  Cho/Cr {fit.ratios['Cho/Cr']:.2f}",
         f"Cho/NAA {fit.ratios['Cho/NAA']:.2f}" + (f"  mI/Cr {fit.ratios['mI/Cr']:.2f}" if fit.ratios.get("mI/Cr") is not None else ""),
-        f"SNR {fit.snr_naa:.0f}  R² {fit.r2_fit:.2f}" + (f"  FWHM {fit.raw.prescan.fwhm_hz:.0f}Гц" if fit.raw.prescan.fwhm_hz else ""),
+        f"SNR {fit.snr_naa:.0f}  R² {fit.r2_fit:.2f}" + (f"  FWHM {fit.raw.prescan.fwhm_hz:.0f} {tr('plot_hz', lang)}" if fit.raw.prescan.fwhm_hz else ""),
     ]
     ax.text(
         0.985, 0.96, "\n".join(badge_lines),
@@ -256,11 +258,12 @@ def generate_overview_png(
     anatomy: AnatomyVolume | None,
     canon_labels: np.ndarray | None,
     anonymize: bool = False,
+    lang: str = "en",
 ) -> Path:
     all_items: list[tuple[VoxelGroup, SpectrumFitResult]] = []
     for g in groups:
         for sp in g.spectra:
-            fr = fits_by_series.get(sp.series_uid)
+            fr = fits_by_series.get(fit_key(sp))
             if fr is not None:
                 all_items.append((g, fr))
 
@@ -271,9 +274,12 @@ def generate_overview_png(
     fig.patch.set_facecolor("#0b0f17")
 
     first_raw = all_items[0][1].raw if all_items else None
-    header = "МР-спектроскопия (GE PROBE-SV)"
+    kinds = [fr.raw.modality_kind for _g, fr in all_items]
+    header = tr("plot_header", lang, kind=kind_label(kinds, lang))
     if first_raw:
-        header += f" · {first_raw.imaging_freq_mhz:.1f} МГц (3T)" if first_raw.imaging_freq_mhz > 100 else f" · {first_raw.imaging_freq_mhz:.1f} МГц"
+        mhz = first_raw.imaging_freq_mhz
+        field = " (3T)" if mhz > 100 else (" (1.5T)" if 50 < mhz < 80 else "")
+        header += f" · {mhz:.1f} {tr('plot_mhz', lang)}{field}"
         if not anonymize and first_raw.patient_id:
             header += f" · ID: {first_raw.patient_id}"
         if first_raw.study_date:
@@ -283,7 +289,7 @@ def generate_overview_png(
     if has_anat:
         outer = fig.add_gridspec(1, 2, width_ratios=[1.05, 1.85], left=0.03, right=0.98, top=0.935, bottom=0.055, wspace=0.14)
         left_gs = outer[0].subgridspec(3, 1, hspace=0.12)
-        focus_vid = next((vid for vid, r in roles.items() if "Очаг" in r), groups[0].voxel_id)
+        focus_vid = next((vid for vid, r in roles.items() if r == "lesion"), groups[0].voxel_id if groups else 1)
         for i, pl in enumerate(("AX", "COR", "SAG")):
             ax_l = fig.add_subplot(left_gs[i, 0])
             _render_plane_slice(ax_l, anatomy, canon_labels, groups, pl, focus_vid, roles)
@@ -294,11 +300,12 @@ def generate_overview_png(
     for i, (g, fr) in enumerate(all_items):
         ax_r = fig.add_subplot(right_gs[i, 0])
         col = VOXEL_COLORS[(g.voxel_id - 1) % len(VOXEL_COLORS)]
-        short_role = "Очаг" if "Очаг" in roles.get(g.voxel_id, "") else ("Норма" if "норма" in roles.get(g.voxel_id, "").lower() else "")
-        _plot_single_spectrum(ax_r, fr, g.label, col, short_role)
-        ax_r.set_ylabel("Отн. (Cr=1)", color="#94a3b8", fontsize=8)
+        code = roles.get(g.voxel_id, "")
+        short_role = tr("role_short_lesion", lang) if code == "lesion" else (tr("role_short_reference", lang) if code == "reference" else "")
+        _plot_single_spectrum(ax_r, fr, g.label, col, short_role, lang=lang)
+        ax_r.set_ylabel(tr("plot_ylabel", lang), color="#94a3b8", fontsize=8)
         if i == n_spec - 1:
-            ax_r.set_xlabel("Химический сдвиг (ppm)", color="#cbd5e1", fontsize=9, fontweight="bold")
+            ax_r.set_xlabel(tr("plot_xlabel", lang), color="#cbd5e1", fontsize=9, fontweight="bold")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(str(out_path), facecolor=fig.get_facecolor(), dpi=150)
@@ -312,6 +319,7 @@ def generate_comparison_png(
     fits_by_series: dict[str, SpectrumFitResult],
     roles: dict[int, str],
     comparisons: list[VoxelComparison],
+    lang: str = "en",
 ) -> Path | None:
     if len(groups) < 2 or not comparisons:
         return None
@@ -327,7 +335,7 @@ def generate_comparison_png(
     fig = plt.figure(figsize=(15.5, 4.1 * n_te + 3.8), dpi=150)
     fig.patch.set_facecolor("#0b0f17")
     fig.suptitle(
-        f"Сравнение вокселей: {g_l.label} (Очаг) vs {g_n.label} (Норма) — нормировка по Cr и по воде (H2O)",
+        tr("cmp_title", lang, a=g_l.label, b=g_n.label),
         color="#f8fafc", fontsize=13, fontweight="bold", x=0.025, y=0.985, ha="left",
     )
 
@@ -339,15 +347,15 @@ def generate_comparison_png(
     for row_i, comp in enumerate(comparisons):
         sp_l = min(g_l.spectra, key=lambda s: abs(s.te_ms - comp.te_ms))
         sp_n = min(g_n.spectra, key=lambda s: abs(s.te_ms - comp.te_ms))
-        fr_l = fits_by_series[sp_l.series_uid]
-        fr_n = fits_by_series[sp_n.series_uid]
+        fr_l = fits_by_series[fit_key(sp_l)]
+        fr_n = fits_by_series[fit_key(sp_n)]
 
         for col_i, mode in enumerate(("cr", "water")):
             ax = fig.add_subplot(gs[row_i, col_i])
             ax.set_facecolor("#0f172a")
             ax.axhline(0.0, color="#334155", linewidth=0.8, linestyle="--")
 
-            for fr, g, col, tag in ((fr_l, g_l, col_l, "Очаг"), (fr_n, g_n, col_n, "Норма")):
+            for fr, g, col, tag in ((fr_l, g_l, col_l, tr("role_short_lesion", lang)), (fr_n, g_n, col_n, tr("role_short_reference", lang))):
                 win = (fr.ppm_cal >= 0.3) & (fr.ppm_cal <= 4.15)
                 x = fr.ppm_cal[win]
                 if mode == "cr":
@@ -371,8 +379,8 @@ def generate_comparison_png(
             ax.tick_params(colors="#94a3b8", labelsize=8)
             for sp in ax.spines.values():
                 sp.set_edgecolor("#334155")
-            mode_title = "Нормировка по Cr (Cr = 1.0)" if mode == "cr" else "Поправка на неподавленную воду (H2O, усл. ед.)"
-            ax.set_title(f"TE {comp.te_ms:.0f} мс · {mode_title}", color="#f8fafc", fontsize=9.5, fontweight="bold", loc="left")
+            mode_title = tr("cmp_mode_cr", lang) if mode == "cr" else tr("cmp_mode_water", lang)
+            ax.set_title(f"TE {comp.te_ms:.0f} {tr('plot_ms', lang)} · {mode_title}", color="#f8fafc", fontsize=9.5, fontweight="bold", loc="left")
             ax.legend(loc="upper right", facecolor="#0b0f17", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=8)
             if row_i == n_te - 1:
                 ax.set_xlabel("ppm", color="#94a3b8", fontsize=8.5)
@@ -380,8 +388,8 @@ def generate_comparison_png(
     comp0 = comparisons[0]
     sp_l0 = min(g_l.spectra, key=lambda s: abs(s.te_ms - comp0.te_ms))
     sp_n0 = min(g_n.spectra, key=lambda s: abs(s.te_ms - comp0.te_ms))
-    fr_l0 = fits_by_series[sp_l0.series_uid]
-    fr_n0 = fits_by_series[sp_n0.series_uid]
+    fr_l0 = fits_by_series[fit_key(sp_l0)]
+    fr_n0 = fits_by_series[fit_key(sp_n0)]
 
     ax_b1 = fig.add_subplot(gs[n_te, 0])
     ax_b1.set_facecolor("#0f172a")
@@ -390,8 +398,8 @@ def generate_comparison_png(
     w_bar = 0.34
     vals_l = [fr_l0.ratios[k] or 0.0 for k in r_keys]
     vals_n = [fr_n0.ratios[k] or 0.0 for k in r_keys]
-    ax_b1.bar(x_pos - w_bar / 2, vals_l, w_bar, color=col_l, label=f"{g_l.label} (Очаг)", alpha=0.9)
-    ax_b1.bar(x_pos + w_bar / 2, vals_n, w_bar, color=col_n, label=f"{g_n.label} (Норма)", alpha=0.9)
+    ax_b1.bar(x_pos - w_bar / 2, vals_l, w_bar, color=col_l, label=f"{g_l.label} ({tr('role_short_lesion', lang)})", alpha=0.9)
+    ax_b1.bar(x_pos + w_bar / 2, vals_n, w_bar, color=col_n, label=f"{g_n.label} ({tr('role_short_reference', lang)})", alpha=0.9)
     ymax_b1 = max(vals_l + vals_n + [1.0]) * 1.30
     ax_b1.set_ylim(0, ymax_b1)
     for i, k in enumerate(r_keys):
@@ -404,7 +412,7 @@ def generate_comparison_png(
     ax_b1.grid(True, axis="y", color="#1e293b", linewidth=0.6, linestyle=":")
     for sp in ax_b1.spines.values():
         sp.set_edgecolor("#334155")
-    ax_b1.set_title(f"Отношения метаболитов (TE {comp0.te_ms:.0f} мс, Δ% Очаг vs Норма)", color="#f8fafc", fontsize=9.5, fontweight="bold", loc="left")
+    ax_b1.set_title(tr("cmp_ratios_title", lang, te=f"{comp0.te_ms:.0f}"), color="#f8fafc", fontsize=9.5, fontweight="bold", loc="left")
     ax_b1.legend(loc="upper right", facecolor="#0b0f17", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=8)
 
     ax_b2 = fig.add_subplot(gs[n_te, 1])
@@ -414,8 +422,8 @@ def generate_comparison_png(
         xw = np.arange(len(w_keys))
         wl = [fr_l0.water_conc[k] or 0.0 for k in w_keys]
         wn = [fr_n0.water_conc[k] or 0.0 for k in w_keys]
-        ax_b2.bar(xw - w_bar / 2, wl, w_bar, color=col_l, label=f"{g_l.label} (Очаг)", alpha=0.9)
-        ax_b2.bar(xw + w_bar / 2, wn, w_bar, color=col_n, label=f"{g_n.label} (Норма)", alpha=0.9)
+        ax_b2.bar(xw - w_bar / 2, wl, w_bar, color=col_l, label=f"{g_l.label} ({tr('role_short_lesion', lang)})", alpha=0.9)
+        ax_b2.bar(xw + w_bar / 2, wn, w_bar, color=col_n, label=f"{g_n.label} ({tr('role_short_reference', lang)})", alpha=0.9)
         ymax_b2 = max(wl + wn + [1.0]) * 1.30
         ax_b2.set_ylim(0, ymax_b2)
         for i, k in enumerate(w_keys):
@@ -425,10 +433,10 @@ def generate_comparison_png(
         ax_b2.set_xticks(xw)
         ax_b2.set_xticklabels(w_keys, color="#e2e8f0", fontsize=9, fontweight="bold")
         h2o_note = f" (H2O Δ: {_fmt_delta(comp0.h2o_delta_pct)})" if comp0.h2o_delta_pct is not None else ""
-        ax_b2.set_title(f"Концентрации с поправкой на H2O (TE {comp0.te_ms:.0f} мс){h2o_note}", color="#f8fafc", fontsize=9.5, fontweight="bold", loc="left")
+        ax_b2.set_title(tr("cmp_water_title", lang, te=f"{comp0.te_ms:.0f}", note=h2o_note), color="#f8fafc", fontsize=9.5, fontweight="bold", loc="left")
         ax_b2.legend(loc="upper right", facecolor="#0b0f17", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=8)
     else:
-        ax_b2.text(0.5, 0.5, "Нет данных неподавленной воды (H2O)", color="#94a3b8", ha="center", va="center", transform=ax_b2.transAxes)
+        ax_b2.text(0.5, 0.5, tr("cmp_no_water", lang), color="#94a3b8", ha="center", va="center", transform=ax_b2.transAxes)
     ax_b2.tick_params(axis="y", colors="#94a3b8", labelsize=8)
     ax_b2.grid(True, axis="y", color="#1e293b", linewidth=0.6, linestyle=":")
     for sp in ax_b2.spines.values():
@@ -458,29 +466,37 @@ def _render_voxel_loc_b64(
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def build_russian_protocol_text(
+def build_protocol_text(
     groups: list[VoxelGroup],
     fits_by_series: dict[str, SpectrumFitResult],
     roles: dict[int, str],
     comparisons: list[VoxelComparison],
     lactate_map: dict[int, LactateAnalysis] | None = None,
     clinical_flags: list[dict[str, str]] | None = None,
+    lang: str = "en",
 ) -> str:
-    lines = ["МР-СПЕКТРОСКОПИЯ (1H-MRS, GE PROBE-SV):"]
+    """Build the ready-to-paste radiology protocol text in the requested language."""
+    kinds = [sp.modality_kind for g in groups for sp in g.spectra]
+    lines = [tr("proto_header", lang, kind=kind_label(kinds, lang))]
+    ms = tr("plot_ms", lang)
     for g in groups:
-        role = roles.get(g.voxel_id, "")
+        role = role_text(roles.get(g.voxel_id, ""), lang)
         loc = ""
         if g.geometry:
             c = g.geometry.center_lps
             s = g.geometry.size_mm
-            loc = f"{g.geometry.hemisphere}, центр LPS ({c[0]:.1f}; {c[1]:.1f}; {c[2]:.1f}) мм, объём {g.geometry.volume_cm3:.1f} см³ ({s[0]:.0f}×{s[1]:.0f}×{s[2]:.0f} мм)"
-        lines.append(f"- Воксель {g.label} ({role}): {loc}.")
+            loc = tr(
+                "proto_loc", lang,
+                hem=g.geometry.hemisphere_label(lang), x=c[0], y=c[1], z=c[2],
+                vol=g.geometry.volume_cm3, sx=s[0], sy=s[1], sz=s[2],
+            )
+        lines.append(tr("proto_voxel", lang, label=g.label, role=role, loc=loc))
         for sp in g.spectra:
-            fr = fits_by_series.get(sp.series_uid)
+            fr = fits_by_series.get(fit_key(sp))
             if fr is None:
                 continue
             r = fr.ratios
-            te_prefix = f"TE {sp.te_ms:.0f} мс (#{sp.series_number}): "
+            te_prefix = tr("proto_te", lang, te=f"{sp.te_ms:.0f}", series=sp.series_number)
             parts = [
                 f"NAA/Cr = {_fmt(r['NAA/Cr'])}",
                 f"Cho/Cr = {_fmt(r['Cho/Cr'])}",
@@ -489,16 +505,19 @@ def build_russian_protocol_text(
             if r.get("mI/Cr") is not None:
                 parts.append(f"mI/Cr = {_fmt(r['mI/Cr'])}")
             if fr.lac_inverted:
-                parts.append("инвертированный дублет лактата (1.33 ppm)")
+                parts.append(tr("proto_lac_inv", lang))
             if fr.water_conc.get("NAA/H2O") is not None:
-                parts.append(
-                    f"[по H2O: NAA={_fmt(fr.water_conc['NAA/H2O'], 1)}, Cr={_fmt(fr.water_conc['Cr/H2O'], 1)}, Cho={_fmt(fr.water_conc['Cho/H2O'], 1)} усл.ед.]"
-                )
-            qc = f"качество {fr.quality_grade.lower()} (SNR {fr.snr_naa:.0f}"
+                parts.append(tr(
+                    "proto_water", lang,
+                    naa=_fmt(fr.water_conc["NAA/H2O"], 1),
+                    cr=_fmt(fr.water_conc["Cr/H2O"], 1),
+                    cho=_fmt(fr.water_conc["Cho/H2O"], 1),
+                ))
+            qc = tr("proto_quality", lang, grade=fr.quality_grade.lower(), snr=fr.snr_naa)
             if sp.prescan.fwhm_hz:
-                qc += f", FWHM {sp.prescan.fwhm_hz:.0f} Гц"
+                qc += tr("proto_fwhm", lang, v=sp.prescan.fwhm_hz)
             if sp.prescan.water_supp_pct:
-                qc += f", подавление воды {sp.prescan.water_supp_pct:.0f}%"
+                qc += tr("proto_ws", lang, v=sp.prescan.water_supp_pct)
             qc += ")"
             lines.append("    " + te_prefix + ", ".join(parts) + f"; {qc}.")
 
@@ -507,13 +526,13 @@ def build_russian_protocol_text(
         for g in groups:
             la = lactate_map.get(g.voxel_id)
             if la:
-                lac_lines.append(f"  {g.label}: {la.status} — {la.explanation}")
+                lac_lines.append(f"  {g.label}: {la.status} - {la.explanation}")
         if lac_lines:
-            lines.append("Анализ лактата / липидов (TE 35 ↔ TE 144):")
+            lines.append(tr("proto_lac_header", lang))
             lines.extend(lac_lines)
 
     if comparisons:
-        lines.append("Сравнительный анализ (очаг vs контралатеральная норма):")
+        lines.append(tr("proto_cmp_header", lang))
         for c in comparisons:
             bits = []
             for k in ("NAA/Cr", "Cho/Cr", "Cho/NAA", "mI/Cr"):
@@ -521,25 +540,25 @@ def build_russian_protocol_text(
                 if d is not None:
                     bits.append(f"{k} {_fmt_delta(d)}")
             if c.h2o_delta_pct is not None:
-                bits.append(f"сигнал H2O {_fmt_delta(c.h2o_delta_pct)}")
-            lines.append(f"  TE {c.te_ms:.0f} мс ({c.lesion_label} vs {c.normal_label}): " + ", ".join(bits) + ".")
+                bits.append(tr("proto_h2o_signal", lang, d=_fmt_delta(c.h2o_delta_pct)))
+            lines.append(f"  TE {c.te_ms:.0f} {ms} ({c.lesion_label} vs {c.normal_label}): " + ", ".join(bits) + ".")
 
         c0 = comparisons[0]
         cho_naa_d = c0.ratio_deltas_pct.get("Cho/NAA") or 0.0
         naa_cr_d = c0.ratio_deltas_pct.get("NAA/Cr") or 0.0
         if cho_naa_d > 35.0 and naa_cr_d < -20.0:
-            lines.append(
-                f"Заключение: в вокселе {c0.lesion_label} определяются выраженные метаболические изменения "
-                f"(снижение NAA/Cr, повышение Cho/Cr и Cho/NAA) по сравнению с контралатеральной нормой ({c0.normal_label}), "
-                f"что характерно для пролиферативного/глиального процесса (оценивать в совокупности со структурной МРТ и контрастированием)."
-            )
+            lines.append(tr("proto_conclusion", lang, lesion=c0.lesion_label, ref=c0.normal_label))
     if clinical_flags:
         for w in clinical_flags:
             if "Cr/H2O" in w.get("title", ""):
-                lines.append("Примечание по воде (H2O): " + w.get("text", ""))
+                lines.append(tr("proto_water_note", lang) + w.get("text", ""))
+    lines.append("")
+    lines.append(tr("proto_disclaimer", lang))
     return "\n".join(lines)
 
 
+# Backwards-compatible alias (older callers).
+build_russian_protocol_text = build_protocol_text
 def generate_html_report(
     out_path: Path,
     groups: list[VoxelGroup],
@@ -551,12 +570,20 @@ def generate_html_report(
     csi_grids: list[CSIGrid],
     protocol_text: str,
     anonymize: bool = False,
+    lang: str = "en",
 ) -> Path:
+    lang = "ru" if str(lang).lower().startswith("ru") else "en"
+    ru = lang == "ru"
+
+    def h(en: str, ru_text: str) -> str:
+        return ru_text if ru else en
+
+    ms = tr("plot_ms", lang)
     js_spectra: list[dict[str, Any]] = []
     for g in groups:
         col = VOXEL_COLORS[(g.voxel_id - 1) % len(VOXEL_COLORS)]
         for sp in g.spectra:
-            fr = fits_by_series.get(sp.series_uid)
+            fr = fits_by_series.get(fit_key(sp))
             if fr is None:
                 continue
             win = (fr.ppm_cal >= 0.20) & (fr.ppm_cal <= 4.25)
@@ -565,7 +592,7 @@ def generate_html_report(
                     "id": f"v{g.voxel_id}_te{int(round(sp.te_ms))}_s{sp.series_number}",
                     "voxel_id": g.voxel_id,
                     "voxel_label": g.label,
-                    "role": roles.get(g.voxel_id, ""),
+                    "role": role_text(roles.get(g.voxel_id, ""), lang),
                     "color": col,
                     "series_number": sp.series_number,
                     "te_ms": round(sp.te_ms, 1),
@@ -604,13 +631,15 @@ def generate_html_report(
             if g.geometry:
                 c = g.geometry.center_lps
                 s = g.geometry.size_mm
-                geom_txt = f"{g.geometry.hemisphere} · LPS ({c[0]:.1f}, {c[1]:.1f}, {c[2]:.1f}) мм · {s[0]:.1f}×{s[1]:.1f}×{s[2]:.1f} мм ({g.geometry.volume_cm3:.1f} см³)"
+                mm = h("mm", "мм")
+                cc = h("cm3", "см³")
+                geom_txt = f"{g.geometry.hemisphere_label(lang)} · LPS ({c[0]:.1f}, {c[1]:.1f}, {c[2]:.1f}) {mm} · {s[0]:.1f}×{s[1]:.1f}×{s[2]:.1f} {mm} ({g.geometry.volume_cm3:.1f} {cc})"
             cards.append(
                 f'<div class="loc-card" style="border-left: 3px solid {col};">'
                 f'<div class="loc-head"><span class="badge" style="background:{col};color:#0b0f17">{html.escape(g.label)}</span>'
-                f'<strong>{html.escape(roles.get(g.voxel_id, ""))}</strong>'
+                f'<strong>{html.escape(role_text(roles.get(g.voxel_id, ""), lang))}</strong>'
                 f'<span class="muted">{html.escape(geom_txt)}</span></div>'
-                f'<img src="data:image/png;base64,{b64}" alt="Локализация {html.escape(g.label)}" /></div>'
+                f'<img src="data:image/png;base64,{b64}" alt="{h("Localization", "Локализация")} {html.escape(g.label)}" /></div>'
             )
         loc_cards_html = "".join(cards)
 
@@ -618,7 +647,7 @@ def generate_html_report(
     for g in groups:
         col = VOXEL_COLORS[(g.voxel_id - 1) % len(VOXEL_COLORS)]
         for sp in g.spectra:
-            fr = fits_by_series.get(sp.series_uid)
+            fr = fits_by_series.get(fit_key(sp))
             if fr is None:
                 continue
             ge = sp.ge_ref
@@ -627,14 +656,14 @@ def generate_html_report(
             table_rows.append(
                 f'<tr>'
                 f'<td><span class="dot" style="background:{col}"></span><strong>{html.escape(g.label)}</strong> #{sp.series_number}</td>'
-                f'<td>{sp.te_ms:.0f} мс</td>'
+                f'<td>{sp.te_ms:.0f} {ms}</td>'
                 f'<td><strong>{_fmt(fr.ratios["NAA/Cr"])}</strong> <span class="muted">({_fmt(ge.naa_cr)})</span></td>'
                 f'<td><strong>{_fmt(fr.ratios["Cho/Cr"])}</strong> <span class="muted">({_fmt(ge.cho_cr)})</span></td>'
                 f'<td><strong>{_fmt(fr.ratios["Cho/NAA"])}</strong></td>'
                 f'<td>{_fmt(fr.ratios["mI/Cr"])} <span class="muted">({_fmt(ge.mi_cr)})</span></td>'
                 f'<td>{_fmt(fr.water_conc["NAA/H2O"], 1)} / {_fmt(fr.water_conc["Cr/H2O"], 1)} / {_fmt(fr.water_conc["Cho/H2O"], 1)}</td>'
                 f'<td>{_fmt(ge.h2o, 0)}</td>'
-                f'<td>{_fmt(sp.prescan.fwhm_hz, 0, " Гц")} · {_fmt(sp.prescan.water_supp_pct, 0, "%")}</td>'
+                f'<td>{_fmt(sp.prescan.fwhm_hz, 0, " " + tr("plot_hz", lang))} · {_fmt(sp.prescan.water_supp_pct, 0, "%")}</td>'
                 f'<td>{fr.snr_naa:.0f} · R² {fr.r2_fit:.2f} · CRLB {crlb_naa}/{crlb_cho}</td>'
                 f'<td><span class="qbadge" style="background:{fr.quality_color}22;color:{fr.quality_color};border:1px solid {fr.quality_color}66">{fr.quality_grade}</span></td>'
                 f'</tr>'
@@ -644,7 +673,7 @@ def generate_html_report(
     for c in comparisons:
         comp_rows.append(
             f'<tr>'
-            f'<td>TE {c.te_ms:.0f} мс ({html.escape(c.lesion_label)} vs {html.escape(c.normal_label)})</td>'
+            f'<td>TE {c.te_ms:.0f} {ms} ({html.escape(c.lesion_label)} vs {html.escape(c.normal_label)})</td>'
             f'<td>{_fmt_delta(c.ratio_deltas_pct.get("NAA/Cr"))}</td>'
             f'<td>{_fmt_delta(c.ratio_deltas_pct.get("Cho/Cr"))}</td>'
             f'<td><strong>{_fmt_delta(c.ratio_deltas_pct.get("Cho/NAA"))}</strong></td>'
@@ -659,9 +688,9 @@ def generate_html_report(
     comp_section = ""
     if comp_rows:
         comp_section = (
-            '<div class="card"><h2>Сравнение вокселей (Δ% Очаг vs Контралатеральная норма)</h2>'
+            f'<div class="card"><h2>{h('Voxel comparison (delta% Lesion vs Contralateral reference)', 'Сравнение вокселей (Δ% Очаг vs Контралатеральная норма)')}</h2>'
             '<div class="tbl-wrap"><table><thead><tr>'
-            '<th>Пара / TE</th><th>Δ NAA/Cr</th><th>Δ Cho/Cr</th><th>Δ Cho/NAA</th><th>Δ mI/Cr</th>'
+            f'<th>{h('Pair / TE', 'Пара / TE')}</th><th>Δ NAA/Cr</th><th>Δ Cho/Cr</th><th>Δ Cho/NAA</th><th>Δ mI/Cr</th>'
             '<th>Δ NAA/H2O</th><th>Δ Cr/H2O</th><th>Δ Cho/H2O</th><th>Δ H2O</th>'
             '</tr></thead><tbody>' + "".join(comp_rows) + '</tbody></table></div></div>'
         )
@@ -674,7 +703,7 @@ def generate_html_report(
             rows_g, cols_g, slc_g = grid.shape
             cells = []
             for v in grid.voxels:
-                fr = fits_by_series.get(f"{v.series_uid}_{v.grid_index}")
+                fr = fits_by_series.get(fit_key(v))
                 if fr is None:
                     continue
                 r_i, c_i, s_i = v.grid_index or (0, 0, 0)
@@ -690,8 +719,8 @@ def generate_html_report(
             csi_payload.append({"desc": grid.series_description, "shape": [rows_g, cols_g, slc_g], "cells": cells})
         csi_json = json.dumps(csi_payload, ensure_ascii=False)
         csi_section = (
-            '<div class="card"><h2>3D/2D CSI — теплокарта метаболитов</h2>'
-            '<div class="controls"><label>Метрика: <select id="csiMetric">'
+            f'<div class="card"><h2>{h('2D/3D CSI - metabolite map', '3D/2D CSI — теплокарта метаболитов')}</h2>'
+            f'<div class="controls"><label>{h("Metric", "Метрика")}: <select id="csiMetric">'
             '<option value="Cho/NAA">Cho/NAA</option><option value="Cho/Cr">Cho/Cr</option>'
             '<option value="NAA/Cr">NAA/Cr</option><option value="Lac/Cr">Lac/Cr</option>'
             '</select></label></div>'
@@ -701,7 +730,7 @@ def generate_html_report(
     first_sp = groups[0].spectra[0] if groups and groups[0].spectra else None
     meta_str = ""
     if first_sp:
-        bits = [f"{first_sp.imaging_freq_mhz:.2f} МГц", f"TR {first_sp.tr_ms:.0f} мс"]
+        bits = [f"{first_sp.imaging_freq_mhz:.2f} {tr('plot_mhz', lang)}", f"TR {first_sp.tr_ms:.0f} {ms}"]
         if not anonymize and first_sp.patient_id:
             bits.append(f"ID {first_sp.patient_id}")
         if first_sp.study_date:
@@ -711,14 +740,14 @@ def generate_html_report(
     data_json = json.dumps(js_spectra, ensure_ascii=False)
     loc_section = ""
     if loc_cards_html and anatomy is not None:
-        loc_section = f'<div class="card"><h2>3D-локализация вокселей на анатомии ({html.escape(anatomy.series_description)})</h2><div class="loc-grid">{loc_cards_html}</div></div>'
+        loc_section = f'<div class="card"><h2>{h("3D voxel localization on anatomy", "3D-локализация вокселей на анатомии")} ({html.escape(anatomy.series_description)})</h2><div class="loc-grid">{loc_cards_html}</div></div>'
 
     html_doc = f"""<!DOCTYPE html>
-<html lang="ru">
+<html lang="{lang}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>МР-спектроскопия (GE) — Клинический отчёт</title>
+<title>{h("MR Spectroscopy - Report", "МР-спектроскопия — Отчёт")}</title>
 <style>
   :root {{ --bg:#0b0f17; --card:#121826; --border:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; }}
   * {{ box-sizing:border-box; }}
@@ -754,40 +783,40 @@ def generate_html_report(
 <body>
 <div class="wrap">
   <header>
-    <h1>МР-спектроскопия (GE) — Клинический анализ</h1>
+    <h1>{h("MR Spectroscopy - Analysis", "МР-спектроскопия — Анализ")}</h1>
     <div class="muted">{html.escape(meta_str)}</div>
   </header>
 
   <div class="card">
-    <h2>Интерактивный анализатор спектра</h2>
+    <h2>{h("Interactive spectrum viewer", "Интерактивный анализатор спектра")}</h2>
     <div class="controls">
-      <label>Спектр / Режим: <select id="specSelect"></select></label>
+      <label>{h("Spectrum / mode", "Спектр / Режим")}: <select id="specSelect"></select></label>
       <div class="btn-group" id="normGroup">
-        <button data-norm="cr" class="active">По креатину (Cr)</button>
-        <button data-norm="water">По воде (H2O)</button>
-        <button data-norm="raw">Исходный</button>
+        <button data-norm="cr" class="active">{h("To creatine (Cr)", "По креатину (Cr)")}</button>
+        <button data-norm="water">{h("To water (H2O)", "По воде (H2O)")}</button>
+        <button data-norm="raw">{h("Raw", "Исходный")}</button>
       </div>
-      <label class="chk"><input type="checkbox" id="chkSpec" checked> Спектр</label>
-      <label class="chk"><input type="checkbox" id="chkFit" checked> Фит (Voigt)</label>
-      <label class="chk"><input type="checkbox" id="chkPeaks"> Отдельные пики</label>
-      <label class="chk"><input type="checkbox" id="chkBase"> Базовая линия</label>
-      <label class="chk"><input type="checkbox" id="chkRes"> Остаток</label>
-      <label class="chk"><input type="checkbox" id="chkLabels" checked> Подписи пиков</label>
+      <label class="chk"><input type="checkbox" id="chkSpec" checked> {h("Spectrum", "Спектр")}</label>
+      <label class="chk"><input type="checkbox" id="chkFit" checked> {h("Fit (Voigt)", "Фит (Voigt)")}</label>
+      <label class="chk"><input type="checkbox" id="chkPeaks"> {h("Individual peaks", "Отдельные пики")}</label>
+      <label class="chk"><input type="checkbox" id="chkBase"> {h("Baseline", "Базовая линия")}</label>
+      <label class="chk"><input type="checkbox" id="chkRes"> {h("Residual", "Остаток")}</label>
+      <label class="chk"><input type="checkbox" id="chkLabels" checked> {h("Peak labels", "Подписи пиков")}</label>
     </div>
     <div class="canvas-box">
       <canvas id="specCanvas"></canvas>
-      <div id="cursorInfo">Наведите курсор на спектр</div>
+      <div id="cursorInfo">{h("Hover over the spectrum", "Наведите курсор на спектр")}</div>
     </div>
   </div>
 
   {loc_section}
 
   <div class="card">
-    <h2>Количественные показатели метаболитов <span class="muted">(в скобках — референс GE из DICOM)</span></h2>
+    <h2>{h("Metabolite quantification", "Количественные показатели метаболитов")} <span class="muted">{h("(in parentheses: vendor reference values from DICOM, GE)", "(в скобках — референс GE из DICOM)")}</span></h2>
     <div class="tbl-wrap"><table>
       <thead><tr>
-        <th>Воксель / Серия</th><th>TE</th><th>NAA/Cr</th><th>Cho/Cr</th><th>Cho/NAA</th><th>mI/Cr</th>
-        <th>По H2O (NAA / Cr / Cho)</th><th>H2O (инт.)</th><th>Прескан (FWHM · WS)</th><th>SNR · R² · CRLB</th><th>Качество</th>
+        <th>{h("Voxel / Series", "Воксель / Серия")}</th><th>TE</th><th>NAA/Cr</th><th>Cho/Cr</th><th>Cho/NAA</th><th>mI/Cr</th>
+        <th>{h("H2O-referenced (NAA / Cr / Cho)", "По H2O (NAA / Cr / Cho)")}</th><th>{h("H2O (signal)", "H2O (инт.)")}</th><th>{h("Prescan (FWHM · WS)", "Прескан (FWHM · WS)")}</th><th>SNR · R² · CRLB</th><th>{h("Quality", "Качество")}</th>
       </tr></thead>
       <tbody>{"".join(table_rows)}</tbody>
     </table></div>
@@ -798,8 +827,8 @@ def generate_html_report(
 
   <div class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-      <h2 style="margin:0;">Текст для радиологического протокола</h2>
-      <button id="btnCopy">Копировать для протокола</button>
+      <h2 style="margin:0;">{h("Radiology protocol text", "Текст для радиологического протокола")}</h2>
+      <button id="btnCopy">{h("Copy for protocol", "Копировать для протокола")}</button>
     </div>
     <pre class="proto" id="protoText">{html.escape(protocol_text)}</pre>
   </div>
@@ -827,14 +856,14 @@ if (voxIds.length >= 2) {{
   for (const te of tes) {{
     const opt = document.createElement("option");
     opt.value = "CMP_" + te;
-    opt.textContent = "Сравнение всех вокселей · TE " + te + " мс";
+    opt.textContent = "{h("Compare all voxels", "Сравнение всех вокселей")} · TE " + te + " {ms}";
     sel.appendChild(opt);
   }}
 }}
 for (const s of SPECTRA) {{
   const opt = document.createElement("option");
   opt.value = s.id;
-  opt.textContent = s.voxel_label + " · #" + s.series_number + " · TE " + s.te_ms + " мс (" + s.role + ")";
+  opt.textContent = s.voxel_label + " · #" + s.series_number + " · TE " + s.te_ms + " {ms} (" + s.role + ")";
   sel.appendChild(opt);
 }}
 
@@ -856,8 +885,8 @@ document.getElementById("btnCopy").addEventListener("click", () => {{
   const txt = document.getElementById("protoText").textContent;
   navigator.clipboard.writeText(txt).then(() => {{
     const b = document.getElementById("btnCopy");
-    b.textContent = "Скопировано!";
-    setTimeout(() => b.textContent = "Копировать для протокола", 1500);
+    b.textContent = "{h("Copied!", "Скопировано!")}";
+    setTimeout(() => b.textContent = "{h("Copy for protocol", "Копировать для протокола")}", 1500);
   }});
 }});
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Адаптер модуля МР-спектроскопии (GE) для Aegleum ToolHost."""
+"""Aegleum ToolHost adapter for the MR Spectroscopy module (mrs-analysis)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 TOOL_ID = "mrs-analysis"
-TOOL_VERSION = "1.1.1"
+TOOL_VERSION = "1.2.0"
 
 
 def emit(payload: dict) -> None:
@@ -82,15 +82,22 @@ def param_number(request: dict, key: str, default: float) -> float:
 def run_host_mode(request: dict, output_dir: Path) -> int:
     emit({"type": "hello", "tool": TOOL_ID, "version": TOOL_VERSION})
 
+    here = Path(__file__).resolve().parent
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    from mrs_analysis.i18n import lang_from_request, role_text, tr
+
+    lang = lang_from_request(request)
+
     mrs_str = role_folder(request, "mrs")
     if not mrs_str:
-        emit({"type": "error", "message": "Не указана папка с серией МР-спектроскопии (вход mrs)."})
+        emit({"type": "error", "message": tr("err_no_input", lang)})
         emit({"type": "done", "code": 1})
         return 1
 
     mrs_path = Path(mrs_str)
     if not mrs_path.exists():
-        emit({"type": "error", "message": f"Путь не найден: {mrs_path}"})
+        emit({"type": "error", "message": tr("err_not_found", lang, path=mrs_path)})
         emit({"type": "done", "code": 1})
         return 1
 
@@ -103,12 +110,8 @@ def run_host_mode(request: dict, output_dir: Path) -> int:
     water_corr = param_flag(request, "water_correction", True)
     anonymize = param_flag(request, "anonymize", False)
 
-    # Ensure local package import works regardless of working directory
-    here = Path(__file__).resolve().parent
-    if str(here) not in sys.path:
-        sys.path.insert(0, str(here))
-
     from mrs_analysis.pipeline import run_mrs_pipeline
+    from mrs_analysis.mrs_parser import fit_key
 
     out_sub = output_dir / "mrs-analysis"
     study_series = request.get("study_series") if isinstance(request.get("study_series"), list) else None
@@ -123,6 +126,7 @@ def run_host_mode(request: dict, output_dir: Path) -> int:
         water_correction=water_corr,
         anonymize=anonymize,
         progress_cb=emit_progress,
+        lang=lang,
     )
 
     if res.overlay_nifti and res.overlay_nifti.is_file():
@@ -130,7 +134,7 @@ def run_host_mode(request: dict, output_dir: Path) -> int:
             "type": "result",
             "kind": "overlay",
             "path": str(res.overlay_nifti),
-            "label": "MRS воксели (3D)",
+            "label": tr("lbl_overlay", lang),
             "palette": "hot",
             "vmin": 0.0,
             "vmax": float(max(1, len(res.groups))),
@@ -138,22 +142,24 @@ def run_host_mode(request: dict, output_dir: Path) -> int:
 
     for vid, m_path in res.voxel_masks:
         if m_path.is_file():
-            role_txt = res.roles.get(vid, "")
-            lbl = f"Воксель V{vid}" + (f" ({role_txt})" if role_txt else "")
+            role_txt = role_text(res.roles.get(vid, ""), lang)
+            lbl = tr("lbl_voxel", lang, label=f"V{vid}") + (f" ({role_txt})" if role_txt else "")
             emit({"type": "result", "kind": "mask", "path": str(m_path), "label": lbl})
 
     if res.metrics_csv and res.metrics_csv.is_file():
-        emit({"type": "result", "kind": "table", "path": str(res.metrics_csv), "label": "Метрики MRS"})
+        emit({"type": "result", "kind": "table", "path": str(res.metrics_csv), "label": tr("lbl_table", lang)})
 
     if res.primary_curve_csv and res.primary_curve_csv.is_file():
-        emit({"type": "result", "kind": "curve", "path": str(res.primary_curve_csv), "label": "Спектр (Cr=1)"})
+        emit({"type": "result", "kind": "curve", "path": str(res.primary_curve_csv), "label": tr("lbl_curve", lang)})
 
     # Emit key clinical scalars for lesion / primary voxel
     for g in res.groups:
         if not g.spectra:
             continue
         sp = g.spectra[0]
-        fr = res.fits_by_series[sp.series_uid]
+        fr = res.fits_by_series.get(fit_key(sp))
+        if fr is None:
+            continue
         if fr.ratios.get("Cho/NAA") is not None:
             emit({"type": "result", "kind": "scalar", "label": f"{g.label} Cho/NAA (TE {sp.te_ms:.0f})", "value": round(fr.ratios["Cho/NAA"], 3), "unit": ""})
         if fr.ratios.get("NAA/Cr") is not None:
@@ -162,10 +168,10 @@ def run_host_mode(request: dict, output_dir: Path) -> int:
             emit({"type": "result", "kind": "scalar", "label": f"{g.label} Cho/Cr (TE {sp.te_ms:.0f})", "value": round(fr.ratios["Cho/Cr"], 3), "unit": ""})
 
     if res.mrs_view_json and res.mrs_view_json.is_file():
-        emit({"type": "result", "kind": "mrs_view", "path": str(res.mrs_view_json), "label": "Интерактивный спектр MRS"})
+        emit({"type": "result", "kind": "mrs_view", "path": str(res.mrs_view_json), "label": tr("lbl_view", lang)})
 
     if res.html_report and res.html_report.is_file():
-        emit({"type": "result", "kind": "report", "path": str(res.html_report), "label": "Интерактивный отчёт MRS (HTML)"})
+        emit({"type": "result", "kind": "report", "path": str(res.html_report), "label": tr("lbl_report", lang)})
 
     emit({"type": "done", "code": 0})
     return 0
@@ -179,12 +185,24 @@ def main() -> int:
     parser.add_argument("--source", default="")
     args, _ = parser.parse_known_args()
 
+    req: dict = {}
     try:
         req = load_request(args.request) if args.request else {}
         out_str = args.output or str(req.get("output") or ".")
         return run_host_mode(req, Path(out_str))
     except Exception as exc:
-        emit({"type": "error", "message": f"Ошибка модуля mrs-analysis: {exc}"})
+        lang = "en"
+        try:
+            from mrs_analysis.i18n import lang_from_request, tr
+
+            lang = lang_from_request(req)
+        except Exception:
+            pass
+        try:
+            msg = tr("err_module", lang, err=exc)
+        except Exception:
+            msg = f"mrs-analysis module error: {exc}"
+        emit({"type": "error", "message": msg})
         emit_log(traceback.format_exc())
         emit({"type": "done", "code": 1})
         return 1

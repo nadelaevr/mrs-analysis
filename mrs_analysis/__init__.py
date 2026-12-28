@@ -1,3 +1,3 @@
-"""GE MR Spectroscopy clinical analysis module for Aegleum."""
+"""MR Spectroscopy analysis module for Aegleum (multi-vendor)."""
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"

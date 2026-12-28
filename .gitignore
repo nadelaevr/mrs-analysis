@@ -9,3 +9,10 @@ build/
 *.nii
 *.nii.gz
 *.dcm
+*.rda
+*.RDA
+*.sdat
+*.SDAT
+*.spar
+*.SPAR
+*.ima

@@ -1,4 +1,16 @@
-"""Parsers for GE PROBE-SV, GE 2D/3D CSI, and standard DICOM MR Spectroscopy."""
+"""Parsers for MR spectroscopy data from GE, Siemens, Philips and other vendors.
+
+Supported inputs:
+- Standard DICOM MR Spectroscopy Storage (SOP Class 1.2.840.10008.5.1.4.1.1.4.2),
+  including Enhanced MR Spectroscopy objects exported by Siemens, Philips and GE
+  (single voxel or 2D/3D CSI; time-domain FIDs or frequency-domain spectra).
+- GE PROBE-SV screen-save images (spectrum rendered into PixelData).
+- GE CSI DICOM objects that carry (5600,0020) Spectroscopy Data.
+- Siemens single-voxel ".rda" exports.
+- Philips ".SDAT" / ".SPAR" pairs (single voxel or CSI).
+
+GE P-files (".7") are not supported; export the spectroscopy series as DICOM.
+"""
 
 from __future__ import annotations
 
@@ -35,6 +47,12 @@ class VoxelGeometry:
         if x < -4.0:
             return "Правое полушарие"
         return "Срединная локализация"
+
+    def hemisphere_label(self, lang: str = "en") -> str:
+        """Localized hemisphere name ("en" or "ru")."""
+        from .i18n import hemisphere_text
+
+        return hemisphere_text(self.center_lps[0], lang)
 
     @property
     def hemisphere_short(self) -> str:
@@ -307,8 +325,16 @@ def extract_probe_sv_curve(px: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def _auto_phase_spectrum(spec_complex: np.ndarray, ppm: np.ndarray) -> np.ndarray:
     """Zero-order phase correction maximizing real positive metabolite peaks (1.8-3.4 ppm)."""
+    spec_complex = np.asarray(spec_complex, dtype=np.complex128)
+    finite = np.isfinite(spec_complex)
+    if not finite.all():
+        spec_complex = np.where(finite, spec_complex, 0.0)
     win = (ppm >= 1.8) & (ppm <= 3.4)
     sub = spec_complex[win] if np.any(win) else spec_complex
+    # Normalize so very large vendor scalings cannot overflow the squared score.
+    scale = float(np.max(np.abs(sub))) if sub.size else 0.0
+    if scale > 0 and math.isfinite(scale):
+        sub = sub / scale
     best_phi = 0.0
     best_score = -np.inf
     for deg in range(0, 360, 2):
@@ -322,90 +348,216 @@ def _auto_phase_spectrum(spec_complex: np.ndarray, ppm: np.ndarray) -> np.ndarra
     return np.real(spec_complex * np.exp(-1j * best_phi))
 
 
-def _parse_standard_dicom_mrs(ds: Dataset, path: Path) -> list[RawSpectrum] | CSIGrid:
-    """Parse standard DICOM MR Spectroscopy Storage (5600,0020) — single voxel or 2D/3D CSI."""
-    raw = np.frombuffer(ds[(0x5600, 0x0020)].value, dtype=np.float32)
-    n_pts = int(ds.get("DataPointColumns", 1024))
-    rows = int(ds.get("Rows", 1))
-    cols = int(ds.get("Columns", 1))
-    n_frames = int(ds.get("NumberOfFrames", 1))
-    bw = _safe_float(ds.get("SpectralWidth"), 2500.0) or 2500.0
-    freq = _safe_float(ds.get("TransmitterFrequency") or ds.get("ImagingFrequency"), 127.77) or 127.77
-    te = _safe_float(ds.get("EchoTime"), 35.0) or 35.0
-    tr = _safe_float(ds.get("RepetitionTime"), 1500.0) or 1500.0
+def _functional_value(ds: Dataset, names: tuple[str, ...]) -> Any:
+    for n in names:
+        if n in ds:
+            return ds.get(n)
+    return None
 
-    # Complex FID pairs (Re, Im)
-    total_voxels = rows * cols * n_frames
-    if raw.size >= total_voxels * n_pts * 2:
-        cpx = raw[: total_voxels * n_pts * 2].reshape(n_frames, rows, cols, n_pts, 2)
-        fids = cpx[..., 0] + 1j * cpx[..., 1]
-    elif raw.size >= total_voxels * n_pts:
-        fids = raw[: total_voxels * n_pts].reshape(n_frames, rows, cols, n_pts).astype(np.complex64)
+
+def _spectrum_from_fid_or_freq(
+    data: np.ndarray,
+    bw: float,
+    freq: float,
+    domain_frequency: bool,
+    ref_ppm: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (ppm descending, complex spectrum) for one voxel on the full spectral width.
+
+    The vendor sign convention of the imaginary channel / frequency axis is
+    resolved on the full spectrum (see _orient_spectrum), because a mirrored
+    spectrum moves the metabolites to the opposite side of the water reference,
+    outside the clinical 4.4 .. -0.5 ppm window.
+    """
+    n_pts = len(data)
+    if domain_frequency:
+        spec_c = np.asarray(data, dtype=np.complex128)
     else:
-        raise ValueError(f"Unexpected SpectroscopyData length {raw.size} for {rows}x{cols}x{n_frames}x{n_pts}")
-
-    # Exponential apodization (2 Hz) + FFT
-    t = np.arange(n_pts, dtype=np.float64) / bw
-    apod = np.exp(-math.pi * 2.0 * t)
+        t = np.arange(n_pts, dtype=np.float64) / bw
+        apod = np.exp(-math.pi * 2.0 * t)
+        spec_c = np.fft.fftshift(np.fft.fft(np.asarray(data) * apod))
     freqs_hz = np.fft.fftshift(np.fft.fftfreq(n_pts, d=1.0 / bw))
-    # Water centered at 4.7 ppm; descending ppm left-to-right
-    ppm = 4.7 - freqs_hz / freq
+    # Reference (water, usually 4.7 ppm) at zero frequency; descending ppm left-to-right
+    ppm = ref_ppm - freqs_hz / freq
     if ppm[0] < ppm[-1]:
         ppm = ppm[::-1]
-        flip_spec = True
-    else:
-        flip_spec = False
+        spec_c = spec_c[::-1]
+    return ppm, spec_c
 
-    # Keep clinical window 4.4 -> -0.5 ppm
+
+def _crop_clinical(ppm: np.ndarray, spec_c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     keep = (ppm <= 4.4) & (ppm >= -0.5)
-    ppm_crop = ppm[keep]
+    if np.sum(keep) < 16:
+        keep = np.ones_like(ppm, dtype=bool)
+    return ppm[keep], spec_c[keep]
+
+
+def _metabolite_score(spec_c: np.ndarray, ppm: np.ndarray) -> float:
+    real = _auto_phase_spectrum(spec_c, ppm)
+    win = (ppm >= -0.5) & (ppm <= 4.4)
+    if np.sum(win) < 16:
+        win = np.ones_like(ppm, dtype=bool)
+    base = real - np.percentile(real[win], 20)
+    pos = np.maximum(base, 0.0)
+    tmpl = np.zeros_like(ppm)
+    for c, w in ((2.02, 1.2), (3.03, 1.0), (3.22, 1.0)):
+        tmpl += w * np.exp(-0.5 * ((ppm - c) / 0.05) ** 2)
+    denom = float(np.sum(pos[win])) + 1e-12
+    return float(np.dot(pos[win], tmpl[win])) / denom
+
+
+def _orient_spectrum(ppm: np.ndarray, specs: list[np.ndarray]) -> tuple[list[np.ndarray], bool]:
+    """Mirror spectra around the reference frequency if that matches metabolite anchors better.
+
+    The decision uses the summed score over all voxels (robust for CSI grids).
+    Mirroring a spectrum around the reference frequency reverses its sample order
+    while the ppm axis stays as is.
+    """
+    if not specs:
+        return specs, False
+    direct = 0.0
+    mirrored = 0.0
+    for sc in specs:
+        direct += _metabolite_score(sc, ppm)
+        mirrored += _metabolite_score(sc[::-1], ppm)
+    if mirrored > 1.35 * max(direct, 1e-12):
+        return [sc[::-1] for sc in specs], True
+    return specs, False
+
+
+def _parse_standard_dicom_mrs(ds: Dataset, path: Path) -> list[RawSpectrum] | CSIGrid:
+    """Parse standard DICOM MR Spectroscopy Storage (5600,0020) - single voxel or 2D/3D CSI."""
+    from .mrs_formats import (
+        dicom_echo_time_ms,
+        dicom_frequency_mhz,
+        dicom_repetition_time_ms,
+        frame_positions_lps,
+        geometry_from_dicom_mrs,
+        safe_float,
+    )
+
+    raw_val = ds[(0x5600, 0x0020)].value
+    raw = np.frombuffer(raw_val, dtype="<f4")
+    rows = int(safe_float(ds.get("Rows"), 1) or 1)
+    cols = int(safe_float(ds.get("Columns"), 1) or 1)
+    n_frames = int(safe_float(ds.get("NumberOfFrames"), 1) or 1)
+    n_pts = int(safe_float(ds.get("DataPointColumns"), 0) or 0)
+    if n_pts <= 0:
+        n_pts = int(safe_float(ds.get("SpectroscopyAcquisitionDataColumns"), 0) or 0)
+    total_voxels = max(1, rows * cols * n_frames)
+    representation = str(ds.get("DataRepresentation", "COMPLEX") or "COMPLEX").upper()
+    per_point = 1 if representation.startswith("REAL") else 2
+    if n_pts <= 0:
+        n_pts = int(raw.size // (total_voxels * per_point))
+    if n_pts <= 0:
+        raise ValueError("DICOM MRS: cannot determine the number of spectral points.")
+
+    bw = safe_float(ds.get("SpectralWidth"))
+    if bw is None or bw <= 0:
+        bw = 2000.0 if (dicom_frequency_mhz(ds) or 127.0) > 100 else 1000.0
+    freq = dicom_frequency_mhz(ds) or 127.77
+    te = dicom_echo_time_ms(ds)
+    te = te if te is not None else 35.0
+    tr = dicom_repetition_time_ms(ds) or 1500.0
+    ref_ppm = safe_float(ds.get("ChemicalShiftReference"), 4.7) or 4.7
+    if ref_ppm <= 0 or ref_ppm > 10:
+        ref_ppm = 4.7
+    domain = str(ds.get("SignalDomainColumns", "TIME") or "TIME").upper()
+    domain_frequency = domain.startswith("FREQ")
+
+    need = total_voxels * n_pts
+    if per_point == 2 and raw.size >= need * 2:
+        cpx = raw[: need * 2].reshape(n_frames, rows, cols, n_pts, 2)
+        fids = cpx[..., 0] + 1j * cpx[..., 1]
+    elif raw.size >= need:
+        fids = raw[:need].reshape(n_frames, rows, cols, n_pts).astype(np.complex64)
+    else:
+        # Dimensions may be swapped or frames counted differently; fall back to flat split.
+        usable = raw.size // per_point
+        n_vox_guess = max(1, usable // n_pts)
+        if per_point == 2:
+            cpx = raw[: n_vox_guess * n_pts * 2].reshape(n_vox_guess, n_pts, 2)
+            flat = cpx[..., 0] + 1j * cpx[..., 1]
+        else:
+            flat = raw[: n_vox_guess * n_pts].reshape(n_vox_guess, n_pts).astype(np.complex64)
+        fids = flat.reshape(1, 1, n_vox_guess, n_pts)
+        n_frames, rows, cols = 1, 1, n_vox_guess
+        total_voxels = n_vox_guess
 
     for_uid = str(ds.get("FrameOfReferenceUID", ""))
     geom = _extract_ge_geometry(ds)
+    std_geom = None if geom is not None else geometry_from_dicom_mrs(ds)
+    if geom is None and std_geom is not None:
+        geom = VoxelGeometry(center_lps=std_geom[0], size_mm=std_geom[1], frame_of_reference_uid=for_uid)
+    positions = frame_positions_lps(ds) if total_voxels > 1 else []
+
+    manufacturer = str(ds.get("Manufacturer", ""))
+    # Transform all voxels, decide the frequency-axis orientation once per series, then crop.
+    full_specs: list[np.ndarray] = []
+    ppm_full: np.ndarray | None = None
+    for sl in range(fids.shape[0]):
+        for r in range(fids.shape[1]):
+            for c in range(fids.shape[2]):
+                ppm_full, spec_c = _spectrum_from_fid_or_freq(fids[sl, r, c], bw, freq, domain_frequency, ref_ppm)
+                full_specs.append(spec_c)
+    assert ppm_full is not None
+    full_specs, _mirrored = _orient_spectrum(ppm_full, full_specs)
+    cropped: list[tuple[np.ndarray, np.ndarray]] = []
+    for spec_c in full_specs:
+        pc, sc = _crop_clinical(ppm_full, spec_c)
+        cropped.append((pc, _auto_phase_spectrum(sc, pc)))
 
     spectra: list[RawSpectrum] = []
-    for sl in range(n_frames):
-        for r in range(rows):
-            for c in range(cols):
-                fid = fids[sl, r, c] * apod
-                spec_c = np.fft.fftshift(np.fft.fft(fid))
-                if flip_spec:
-                    spec_c = spec_c[::-1]
-                spec_crop = spec_c[keep]
-                real_sig = _auto_phase_spectrum(spec_crop, ppm_crop)
+    idx = 0
+    for sl in range(fids.shape[0]):
+        for r in range(fids.shape[1]):
+            for c in range(fids.shape[2]):
+                ppm_crop, real_sig = cropped[idx]
+                vgeom = geom
+                if total_voxels > 1 and idx < len(positions) and all(math.isfinite(v) for v in positions[idx]):
+                    base_size = geom.size_mm if geom else (10.0, 10.0, 10.0)
+                    vsize = (
+                        base_size[0] / max(1, fids.shape[2]),
+                        base_size[1] / max(1, fids.shape[1]),
+                        base_size[2] / max(1, fids.shape[0]),
+                    )
+                    vgeom = VoxelGeometry(center_lps=positions[idx], size_mm=vsize, frame_of_reference_uid=for_uid)
                 spectra.append(
                     RawSpectrum(
                         source_path=str(path),
-                        series_number=int(ds.get("SeriesNumber", 0) or 0),
+                        series_number=int(safe_float(ds.get("SeriesNumber"), 0) or 0),
                         series_description=str(ds.get("SeriesDescription", "MRS")),
                         series_uid=str(ds.get("SeriesInstanceUID", "")),
                         study_uid=str(ds.get("StudyInstanceUID", "")),
-                        modality_kind="GE_CSI_VOXEL" if total_voxels > 1 else "DICOM_MRS",
-                        te_ms=te,
-                        tr_ms=tr,
-                        imaging_freq_mhz=freq,
-                        bandwidth_hz=bw,
+                        modality_kind=("CSI_VOXEL" if total_voxels > 1 else "DICOM_MRS"),
+                        te_ms=float(te),
+                        tr_ms=float(tr),
+                        imaging_freq_mhz=float(freq),
+                        bandwidth_hz=float(bw),
                         ppm=ppm_crop.copy(),
                         signal=real_sig,
-                        geometry=geom,
+                        geometry=vgeom,
+                        prescan=_extract_ge_prescan(ds),
+                        ge_ref=_extract_ge_ref_quant(ds),
                         patient_name=str(ds.get("PatientName", "")),
                         patient_id=str(ds.get("PatientID", "")),
                         study_date=str(ds.get("StudyDate", "")),
-                        manufacturer=str(ds.get("Manufacturer", "")),
+                        manufacturer=manufacturer,
                         grid_index=(r, c, sl) if total_voxels > 1 else None,
                     )
                 )
+                idx += 1
 
     if total_voxels > 1:
         center = geom.center_lps if geom else (0.0, 0.0, 0.0)
         fov = geom.size_mm if geom else (float(cols * 10), float(rows * 10), float(n_frames * 10))
         return CSIGrid(
-            series_number=int(ds.get("SeriesNumber", 0) or 0),
-            series_description=str(ds.get("SeriesDescription", "3D CSI")),
+            series_number=int(safe_float(ds.get("SeriesNumber"), 0) or 0),
+            series_description=str(ds.get("SeriesDescription", "CSI")),
             series_uid=str(ds.get("SeriesInstanceUID", "")),
-            te_ms=te,
-            tr_ms=tr,
-            imaging_freq_mhz=freq,
+            te_ms=float(te),
+            tr_ms=float(tr),
+            imaging_freq_mhz=float(freq),
             shape=(rows, cols, n_frames),
             center_lps=center,
             fov_mm=fov,
@@ -415,8 +567,99 @@ def _parse_standard_dicom_mrs(ds: Dataset, path: Path) -> list[RawSpectrum] | CS
     return spectra
 
 
+def _spectra_from_fid_dict(info: dict[str, Any], path: Path, kind: str) -> tuple[list[RawSpectrum], list[CSIGrid]]:
+    """Convert raw FIDs from Siemens RDA / Philips SDAT readers into RawSpectrum objects."""
+    from .mrs_formats import PROTON_MHZ_PER_T
+
+    fids = np.asarray(info["fids"])
+    n_vox = fids.shape[0]
+    n_pts = fids.shape[1]
+    freq = info.get("freq_mhz") or 127.77
+    bw = info.get("bandwidth_hz") or (2000.0 if freq > 100 else 1000.0)
+    te = info.get("te_ms") or 35.0
+    tr = info.get("tr_ms") or 1500.0
+    geom = None
+    if info.get("center_lps") is not None and info.get("size_mm") is not None:
+        geom = VoxelGeometry(center_lps=tuple(info["center_lps"]), size_mm=tuple(info["size_mm"]))
+    uid = info.get("series_uid") or f"{kind}:{path.name}"
+    shape = info.get("shape") or (1, n_vox, 1)
+    full_specs: list[np.ndarray] = []
+    ppm_full: np.ndarray | None = None
+    for i in range(n_vox):
+        ppm_full, spec_c = _spectrum_from_fid_or_freq(fids[i], float(bw), float(freq), False, 4.7)
+        full_specs.append(spec_c)
+    if ppm_full is None:
+        raise ValueError("No spectra in file.")
+    full_specs, _mirrored = _orient_spectrum(ppm_full, full_specs)
+
+    spectra: list[RawSpectrum] = []
+    for i in range(n_vox):
+        ppm_crop, sc = _crop_clinical(ppm_full, full_specs[i])
+        real_sig = _auto_phase_spectrum(sc, ppm_crop)
+        grid_index = None
+        if n_vox > 1:
+            cols = max(1, shape[1])
+            grid_index = ((i // cols) % max(1, shape[0]), i % cols, i // max(1, shape[0] * cols))
+        spectra.append(
+            RawSpectrum(
+                source_path=str(path),
+                series_number=int(info.get("series_number") or 0),
+                series_description=str(info.get("series_description") or kind),
+                series_uid=str(uid),
+                study_uid=str(info.get("study_uid") or ""),
+                modality_kind=kind if n_vox == 1 else "CSI_VOXEL",
+                te_ms=float(te),
+                tr_ms=float(tr),
+                imaging_freq_mhz=float(freq),
+                bandwidth_hz=float(bw),
+                ppm=ppm_crop.copy(),
+                signal=real_sig,
+                geometry=geom,
+                patient_name=str(info.get("patient_name") or ""),
+                patient_id=str(info.get("patient_id") or ""),
+                study_date=str(info.get("study_date") or ""),
+                manufacturer="SIEMENS" if kind == "SIEMENS_RDA" else "PHILIPS",
+                grid_index=grid_index,
+            )
+        )
+    if n_vox > 1:
+        grid = CSIGrid(
+            series_number=int(info.get("series_number") or 0),
+            series_description=str(info.get("series_description") or kind),
+            series_uid=str(uid),
+            te_ms=float(te),
+            tr_ms=float(tr),
+            imaging_freq_mhz=float(freq),
+            shape=(int(shape[0]), int(shape[1]), int(shape[2]) if len(shape) > 2 else 1),
+            center_lps=geom.center_lps if geom else (0.0, 0.0, 0.0),
+            fov_mm=geom.size_mm if geom else (float(shape[1] * 10), float(shape[0] * 10), 10.0),
+            frame_of_reference_uid="",
+            voxels=spectra,
+        )
+        return [], [grid]
+    return spectra, []
+
+
 def parse_mrs_file(path: Path) -> tuple[list[RawSpectrum], list[CSIGrid]]:
-    """Parse a single MRS DICOM file into RawSpectrum list and/or CSIGrid list."""
+    """Parse a single MRS file (DICOM, Siemens .rda, Philips .SDAT/.SPAR)."""
+    from .mrs_formats import find_sdat_for_spar, find_spar_for_sdat, read_philips_sdat, read_siemens_rda
+
+    suffix = path.suffix.lower()
+    if suffix == ".rda":
+        return _spectra_from_fid_dict(read_siemens_rda(path), path, "SIEMENS_RDA")
+    if suffix in (".sdat", ".spar"):
+        if suffix == ".spar":
+            sdat = find_sdat_for_spar(path)
+            if sdat is None:
+                raise ValueError(f"Philips SPAR without matching SDAT: {path.name}")
+            spar = path
+        else:
+            sdat = path
+            spar = find_spar_for_sdat(path)
+            if spar is None:
+                raise ValueError(f"Philips SDAT without matching SPAR: {path.name}")
+        return _spectra_from_fid_dict(read_philips_sdat(sdat, spar), sdat, "PHILIPS_SDAT")
+
     ds = pydicom.dcmread(str(path), force=True)
     if (0x5600, 0x0020) in ds:
         res = _parse_standard_dicom_mrs(ds, path)
@@ -424,17 +667,21 @@ def parse_mrs_file(path: Path) -> tuple[list[RawSpectrum], list[CSIGrid]]:
             return [], [res]
         return res, []
 
-    # GE PROBE-SV
+    # GE PROBE-SV screen save: the processed spectrum is rendered into PixelData.
+    if "PixelData" not in ds:
+        raise ValueError(f"Not an MR spectroscopy file: {path.name}")
     px = ds.pixel_array
     ppm, signal = extract_probe_sv_curve(px)
-    te = _safe_float(ds.get("EchoTime"), 35.0) or 35.0
-    tr = _safe_float(ds.get("RepetitionTime"), 1500.0) or 1500.0
-    freq = _safe_float(ds.get("ImagingFrequency"), 127.77) or 127.77
+    from .mrs_formats import dicom_echo_time_ms, dicom_frequency_mhz, dicom_repetition_time_ms
+
+    te = dicom_echo_time_ms(ds) or 35.0
+    tr = dicom_repetition_time_ms(ds) or 1500.0
+    freq = dicom_frequency_mhz(ds) or 127.77
     bw = _safe_float(ds.get((0x0019, 0x10A7)).value if (0x0019, 0x10A7) in ds else None, 5000.0) or 5000.0
 
     spec = RawSpectrum(
         source_path=str(path),
-        series_number=int(ds.get("SeriesNumber", 0) or 0),
+        series_number=int(_safe_float(ds.get("SeriesNumber"), 0) or 0),
         series_description=str(ds.get("SeriesDescription", "PROBE-SV")),
         series_uid=str(ds.get("SeriesInstanceUID", "")),
         study_uid=str(ds.get("StudyInstanceUID", "")),
@@ -464,7 +711,7 @@ def _iter_dicom_files(root: Path, max_files: int = 5000) -> list[Path]:
         if not p.is_file():
             continue
         suf = p.suffix.lower()
-        if suf in (".dcm", ".ima", "") and not p.name.startswith("."):
+        if suf in (".dcm", ".ima", "", ".rda", ".sdat", ".spar") and not p.name.startswith("."):
             if p.stat().st_size >= 512:
                 found.append(p)
                 if len(found) >= max_files:
@@ -485,10 +732,29 @@ def discover_mrs_in_path(
     mrs_paths: list[Path] = []
     seen_series: set[str] = set()
 
+    def add_vendor_file(f: Path) -> None:
+        """Register Siemens .rda / Philips .SDAT (or .SPAR without SDAT) exports."""
+        suf = f.suffix.lower()
+        if suf == ".spar":
+            from .mrs_formats import find_sdat_for_spar
+
+            if find_sdat_for_spar(f) is not None:
+                return  # the SDAT partner is registered instead
+        key = str(f.resolve()) if f.exists() else str(f)
+        if suf == ".sdat":
+            key = str(f.with_suffix("").resolve())
+        if key not in seen_series:
+            seen_series.add(key)
+            mrs_paths.append(f)
+
     def scan_dir(folder: Path, require_study_uid: str) -> None:
         # Fast series-level probe: check first DICOM in each leaf directory first
         dirs_checked: dict[Path, list[Path]] = {}
         for f in _iter_dicom_files(folder):
+            if f.suffix.lower() in (".rda", ".sdat", ".spar"):
+                if not require_study_uid:
+                    add_vendor_file(f)
+                continue
             dirs_checked.setdefault(f.parent, []).append(f)
         for d, files in sorted(dirs_checked.items()):
             # Check first file in directory (if a directory has 150 T1 slices, we skip the other 149 immediately!)
@@ -547,7 +813,9 @@ def discover_mrs_in_path(
                 probe_path = Path(cand_first) if cand_first and Path(cand_first).is_file() else (Path(cand_folder) if cand_folder else None)
                 if probe_path is None or not probe_path.exists():
                     continue
-                if probe_path.is_file():
+                if probe_path.is_file() and probe_path.suffix.lower() in (".rda", ".sdat", ".spar"):
+                    add_vendor_file(probe_path)
+                elif probe_path.is_file():
                     try:
                         ds = pydicom.dcmread(str(probe_path), stop_before_pixels=True, force=True)
                     except Exception:
@@ -572,7 +840,7 @@ def discover_mrs_in_path(
                 if len(entries) <= 80:
                     scan_dir(parent, study_uid)
                 else:
-                    # Priority 3: PACS temp fallback (%TEMP%/pet-viewer-pacs-*)
+                    # Priority 3: viewer PACS cache folders stored side by side in the temp directory
                     pacs_dirs = [
                         e for e in entries
                         if e.is_dir() and e.name.lower().startswith("pet-viewer-pacs")
@@ -599,7 +867,13 @@ def group_spectra_by_voxel(spectra: list[RawSpectrum], tol_mm: float = 5.0) -> l
     groups: list[VoxelGroup] = []
     for spec in spectra:
         matched: VoxelGroup | None = None
-        if spec.geometry is not None:
+        if spec.grid_index is not None:
+            # CSI voxels: keep each grid position separate, even if per-voxel positions are unknown.
+            for grp in groups:
+                if grp.spectra and grp.spectra[0].grid_index == spec.grid_index and grp.spectra[0].series_uid == spec.series_uid:
+                    matched = grp
+                    break
+        elif spec.geometry is not None:
             c = np.array(spec.geometry.center_lps, dtype=np.float64)
             for grp in groups:
                 if grp.geometry is not None:
@@ -621,3 +895,10 @@ def group_spectra_by_voxel(spectra: list[RawSpectrum], tol_mm: float = 5.0) -> l
     for grp in groups:
         grp.spectra.sort(key=lambda s: (s.te_ms, s.series_number))
     return groups
+
+
+def fit_key(spec: RawSpectrum) -> str:
+    """Stable key of a spectrum in the fits dictionary (CSI voxels share a series UID)."""
+    if spec.grid_index is not None:
+        return f"{spec.series_uid}_{spec.grid_index}"
+    return spec.series_uid or spec.source_path
