@@ -32,7 +32,7 @@ def _score_anatomy_candidate(ds: pydicom.Dataset, n_files: int, target_for: str)
         return -1.0
     for_uid = str(ds.get("FrameOfReferenceUID", ""))
     desc = str(ds.get("SeriesDescription", "")).upper()
-    if any(k in desc for k in ("PROBE", "CSI", "SPECTRO", "LOCALIZER", "SCOUT", "SCREEN")):
+    if any(k in desc for k in ("PROBE", "CSI", "SPECTRO", "LOCALIZER", "SCOUT", "SCREEN", "DWI", "DTI", "ADC", "DIFF", "TRACE", "PWI", "PERF", "SWAN", "FRACTIONAL", "ISOTROPIC", "AVERAGE DC", "BOLD", "FMRI")):
         return -1.0
     score = float(min(n_files, 300))
     if target_for and for_uid == target_for:
@@ -134,7 +134,16 @@ def load_anatomy(path: Path, target_series_uid: str = "") -> AnatomyVolume:
     if target_series_uid and len(by_uid.get(target_series_uid, [])) >= 2:
         slices = by_uid[target_series_uid]
     elif by_uid:
-        slices = max(by_uid.values(), key=len)
+        scored = [
+            (_score_anatomy_candidate(grp[0][2], len(grp), ""), len(grp), grp)
+            for grp in by_uid.values()
+            if len(grp) >= 2
+        ]
+        if scored:
+            scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+            slices = scored[0][2]
+        else:
+            slices = []
     else:
         slices = []
 

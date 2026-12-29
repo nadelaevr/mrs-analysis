@@ -45,8 +45,10 @@ def load_request(raw: str) -> dict:
 
 def role_series_uid(request: dict, role: str) -> str:
     for item in request.get("series") or []:
-        if isinstance(item, dict) and item.get("role") == role and item.get("series_uid"):
-            return str(item["series_uid"])
+        if isinstance(item, dict) and item.get("role") == role:
+            uid = item.get("uid") or item.get("series_uid")
+            if uid:
+                return str(uid)
     return ""
 
 
