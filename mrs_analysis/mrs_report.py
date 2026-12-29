@@ -688,9 +688,9 @@ def generate_html_report(
     comp_section = ""
     if comp_rows:
         comp_section = (
-            f'<div class="card"><h2>{h('Voxel comparison (delta% Lesion vs Contralateral reference)', 'Сравнение вокселей (Δ% Очаг vs Контралатеральная норма)')}</h2>'
+            f'<div class="card"><h2>{h("Voxel comparison (delta% Lesion vs Contralateral reference)", "Сравнение вокселей (Δ% Очаг vs Контралатеральная норма)")}</h2>'
             '<div class="tbl-wrap"><table><thead><tr>'
-            f'<th>{h('Pair / TE', 'Пара / TE')}</th><th>Δ NAA/Cr</th><th>Δ Cho/Cr</th><th>Δ Cho/NAA</th><th>Δ mI/Cr</th>'
+            f'<th>{h("Pair / TE", "Пара / TE")}</th><th>Δ NAA/Cr</th><th>Δ Cho/Cr</th><th>Δ Cho/NAA</th><th>Δ mI/Cr</th>'
             '<th>Δ NAA/H2O</th><th>Δ Cr/H2O</th><th>Δ Cho/H2O</th><th>Δ H2O</th>'
             '</tr></thead><tbody>' + "".join(comp_rows) + '</tbody></table></div></div>'
         )
@@ -719,7 +719,7 @@ def generate_html_report(
             csi_payload.append({"desc": grid.series_description, "shape": [rows_g, cols_g, slc_g], "cells": cells})
         csi_json = json.dumps(csi_payload, ensure_ascii=False)
         csi_section = (
-            f'<div class="card"><h2>{h('2D/3D CSI - metabolite map', '3D/2D CSI — теплокарта метаболитов')}</h2>'
+            f'<div class="card"><h2>{h("2D/3D CSI - metabolite map", "3D/2D CSI — теплокарта метаболитов")}</h2>'
             f'<div class="controls"><label>{h("Metric", "Метрика")}: <select id="csiMetric">'
             '<option value="Cho/NAA">Cho/NAA</option><option value="Cho/Cr">Cho/Cr</option>'
             '<option value="NAA/Cr">NAA/Cr</option><option value="Lac/Cr">Lac/Cr</option>'
