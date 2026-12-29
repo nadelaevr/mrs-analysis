@@ -63,6 +63,7 @@ def run_mrs_pipeline(
     mrs_input: Path,
     output_dir: Path,
     anatomy_input: Path | None = None,
+    anatomy_series_uid: str = "",
     study_series: list[dict[str, Any]] | None = None,
     auto_scan_study: bool = True,
     auto_find_anatomy: bool = True,
@@ -140,7 +141,7 @@ def run_mrs_pipeline(
     if anat_path is not None and anat_path.exists():
         report(0.62, tr("prog_anatomy", lang, name=anat_path.name))
         try:
-            anatomy = load_anatomy(anat_path)
+            anatomy = load_anatomy(anat_path, target_series_uid=anatomy_series_uid)
             overlay_nifti, voxel_masks, canon_labels = build_voxel_masks(anatomy, groups, output_dir)
         except Exception:
             anatomy = None

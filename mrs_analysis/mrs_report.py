@@ -268,7 +268,7 @@ def generate_overview_png(
                 all_items.append((g, fr))
 
     n_spec = max(1, len(all_items))
-    has_anat = anatomy is not None and canon_labels is not None
+    has_anat = anatomy is not None and anatomy.has_pixels and canon_labels is not None
 
     fig = plt.figure(figsize=(16.5 if has_anat else 11.5, max(8.5, 2.55 * n_spec)), dpi=150)
     fig.patch.set_facecolor("#0b0f17")
@@ -622,7 +622,7 @@ def generate_html_report(
             )
 
     loc_cards_html = ""
-    if anatomy is not None and canon_labels is not None:
+    if anatomy is not None and anatomy.has_pixels and canon_labels is not None:
         cards = []
         for g in groups:
             b64 = _render_voxel_loc_b64(anatomy, canon_labels, groups, g.voxel_id, roles)

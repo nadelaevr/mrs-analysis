@@ -43,6 +43,13 @@ def load_request(raw: str) -> dict:
     return json.loads(text)
 
 
+def role_series_uid(request: dict, role: str) -> str:
+    for item in request.get("series") or []:
+        if isinstance(item, dict) and item.get("role") == role and item.get("series_uid"):
+            return str(item["series_uid"])
+    return ""
+
+
 def role_folder(request: dict, role: str) -> str:
     for item in request.get("series") or []:
         if isinstance(item, dict) and item.get("role") == role and item.get("folder"):
@@ -102,6 +109,7 @@ def run_host_mode(request: dict, output_dir: Path) -> int:
         return 1
 
     t1_str = role_folder(request, "t1")
+    t1_uid = role_series_uid(request, "t1")
     anat_path = Path(t1_str) if t1_str and Path(t1_str).exists() else None
 
     auto_scan = param_flag(request, "auto_scan_study", True)
@@ -119,6 +127,7 @@ def run_host_mode(request: dict, output_dir: Path) -> int:
         mrs_input=mrs_path,
         output_dir=out_sub,
         anatomy_input=anat_path,
+        anatomy_series_uid=t1_uid,
         study_series=study_series,
         auto_scan_study=auto_scan,
         auto_find_anatomy=auto_anat,

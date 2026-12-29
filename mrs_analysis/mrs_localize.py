@@ -24,6 +24,7 @@ class AnatomyVolume:
     canon_affine_ras: np.ndarray
     canon_voxel_sizes: tuple[float, float, float]
     series_uid: str = ""
+    has_pixels: bool = True
 
 
 def _score_anatomy_candidate(ds: pydicom.Dataset, n_files: int, target_for: str) -> float:
@@ -81,7 +82,7 @@ def find_best_anatomy_folder(
     return best_path
 
 
-def load_anatomy(path: Path) -> AnatomyVolume:
+def load_anatomy(path: Path, target_series_uid: str = "") -> AnatomyVolume:
     """Load 3D anatomy from either a NIfTI file or a DICOM series folder."""
     if path.is_file() and (path.name.endswith(".nii") or path.name.endswith(".nii.gz")):
         img = nib.load(str(path))
@@ -104,38 +105,48 @@ def load_anatomy(path: Path) -> AnatomyVolume:
             canon_voxel_sizes=zooms,
         )
 
-    # DICOM folder
+    # DICOM folder: read headers first so mixed-series folders and compressed
+    # transfer syntaxes (JPEG-LS / JPEG 2000 / JPEG Lossless without codecs)
+    # still yield exact 3D voxel geometry and NIfTI masks for Aegleum.
     folder = path if path.is_dir() else path.parent
-    slices: list[tuple[float, pydicom.Dataset]] = []
-    first_iop = None
+    by_uid: dict[str, list[tuple[float, Path, pydicom.Dataset]]] = {}
     for f in sorted(folder.iterdir()):
         if not f.is_file() or f.stat().st_size < 1024:
             continue
         try:
-            ds = pydicom.dcmread(str(f), force=True)
+            ds = pydicom.dcmread(str(f), stop_before_pixels=True, force=True)
         except Exception:
             continue
-        if "PixelData" not in ds or "ImagePositionPatient" not in ds or "ImageOrientationPatient" not in ds:
+        if "Rows" not in ds or "Columns" not in ds or "ImagePositionPatient" not in ds or "ImageOrientationPatient" not in ds:
             continue
-        iop = np.array([float(x) for x in ds.ImageOrientationPatient], dtype=np.float64)
-        if first_iop is None:
-            first_iop = iop
-        row_cos = iop[:3]
-        col_cos = iop[3:]
-        normal = np.cross(row_cos, col_cos)
-        ipp = np.array([float(x) for x in ds.ImagePositionPatient], dtype=np.float64)
+        try:
+            iop = np.array([float(x) for x in ds.ImageOrientationPatient], dtype=np.float64)
+            ipp = np.array([float(x) for x in ds.ImagePositionPatient], dtype=np.float64)
+            if iop.size < 6 or ipp.size < 3:
+                continue
+        except Exception:
+            continue
+        normal = np.cross(iop[:3], iop[3:6])
         proj = float(np.dot(ipp, normal))
-        slices.append((proj, ds))
+        uid = str(ds.get("SeriesInstanceUID", ""))
+        by_uid.setdefault(uid, []).append((proj, f, ds))
+
+    if target_series_uid and len(by_uid.get(target_series_uid, [])) >= 2:
+        slices = by_uid[target_series_uid]
+    elif by_uid:
+        slices = max(by_uid.values(), key=len)
+    else:
+        slices = []
 
     if len(slices) < 2:
         raise ValueError(f"Not enough 3D DICOM slices found in {folder}")
 
     slices.sort(key=lambda t: t[0])
-    ds0 = slices[0][1]
-    ds_last = slices[-1][1]
+    ds0 = slices[0][2]
+    ds_last = slices[-1][2]
     iop = np.array([float(x) for x in ds0.ImageOrientationPatient], dtype=np.float64)
     row_cos = iop[:3]
-    col_cos = iop[3:]
+    col_cos = iop[3:6]
     try:
         ps = [float(x) for x in ds0.PixelSpacing]
         if len(ps) < 2 or min(ps) <= 0:
@@ -150,11 +161,22 @@ def load_anatomy(path: Path) -> AnatomyVolume:
     n_slc = len(slices)
     # Volume indexed as (col, row, slice) so affine column 0 = row_cos*ps[1], col 1 = col_cos*ps[0]
     vol = np.zeros((cols, rows, n_slc), dtype=np.float32)
-    for k, (_, ds) in enumerate(slices):
-        arr = ds.pixel_array.astype(np.float32)
-        slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
-        inter = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
-        vol[:, :, k] = (arr * slope + inter).T
+    has_pixels = True
+    for k, (_, fpath, _) in enumerate(slices):
+        try:
+            ds_full = pydicom.dcmread(str(fpath), force=True)
+            arr = ds_full.pixel_array.astype(np.float32)
+            if arr.ndim > 2:
+                arr = arr[0]
+            slope = float(getattr(ds_full, "RescaleSlope", 1.0) or 1.0)
+            inter = float(getattr(ds_full, "RescaleIntercept", 0.0) or 0.0)
+            vol[:, :, k] = (arr * slope + inter).T
+        except Exception:
+            # Compressed DICOM without a Python pixel codec (e.g. JPEG-LS / JPEG2000):
+            # keep exact geometry so 3D voxel masks are still generated for Aegleum.
+            has_pixels = False
+            vol.fill(0.0)
+            break
 
     # LPS affine -> RAS affine (negate X and Y rows)
     aff_lps = np.eye(4, dtype=np.float64)
@@ -181,6 +203,7 @@ def load_anatomy(path: Path) -> AnatomyVolume:
         canon_affine_ras=c_aff,
         canon_voxel_sizes=zooms,
         series_uid=str(ds0.get("SeriesInstanceUID", "")),
+        has_pixels=has_pixels,
     )
 
 
